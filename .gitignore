@@ -1,0 +1,29 @@
+# OS
+.DS_Store
+
+# Runtime logs & PIDs
+.logs/
+
+# Secrets & environment files (NEVER commit)
+.env
+**/.env
+**/.env.local
+**/.env.*.local
+**/.encryption-key
+**/jwt-secret
+
+# Local databases & runtime data
+9router-master/.data/
+freellmapi-main/server/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Dependencies & build artifacts
+**/node_modules/
+9router-master/.next/
+freellmapi-main/**/dist/
+router-control-app/AppIcon.iconset/
