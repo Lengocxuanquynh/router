@@ -2608,57 +2608,34 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     if (members && members.length > 0) {
       groupChain = resolveModelGroupCandidates(members, resolved!.demotedDbIds);
       if (groupChain.length === 0) {
-        // Distinguish a catalog-disabled model (404 model_not_found, OpenAI
-        // semantics) from one whose providers are present but unusable
-        // (chain-disabled / no key) — the latter is a server-side
-        // configuration gap, so it renders an honest 503.
-        const placeholders = members.map(() => '?').join(',');
-        const anyEnabled = db.prepare(`SELECT 1 FROM models m WHERE m.id IN (${placeholders}) AND m.enabled = 1 AND NOT ${retiredUpstreamSwitchedOffSql(getActiveProfileId(db))} LIMIT 1`).get(...members);
-        if (anyEnabled) {
-          res.status(503).json({
-            error: {
-              message: `Model '${requestedModel}' has no providers with an enabled key. Add a provider API key for it, use 'auto' (or omit the 'model' field) to auto-route, or call /v1/models for the available list.`,
-              type: 'service_unavailable',
-              code: 'no_providers_configured',
-            },
-            execution_id: requestGroupId,
-          });
-        } else {
-          res.status(404).json({
-            error: {
-              message: `Model '${requestedModel}' is disabled. Use 'auto' (or omit the 'model' field) to auto-route, or call /v1/models for the available list.`,
-              type: 'invalid_request_error',
-              code: 'model_not_found',
-            },
-            execution_id: requestGroupId,
-          });
-        }
-        return;
+        // No enabled key serves any member of this model group (e.g. Cline sending default 'gpt-4o').
+        // Fall back to 'auto' so the active healthy pool handles the request instead of failing 503.
+        groupChain = undefined;
+        resolvedChain = resolveRoutingChain('auto');
+        strategyKey = resolvedChain.strategyKey === 'auto' ? undefined : resolvedChain.strategyKey;
+        preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionIdHeader, strategyKey), resolvedChain?.chain);
+      } else {
+        stickyStrategyKey = requestedModel;
+        strictPinnedModel = requestedModel;
+        const sticky = getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey);
+        // Only prefer the sticky member if it's actually IN this group — passing a
+        // non-member as preferredModelDbId would make routeRequest inject an
+        // off-group model and break strict pinning.
+        preferredModel = (sticky != null && groupChain.some(r => r.model_db_id === sticky)) ? sticky : undefined;
       }
-      stickyStrategyKey = requestedModel;
-      strictPinnedModel = requestedModel;
-      const sticky = getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey);
-      // Only prefer the sticky member if it's actually IN this group — passing a
-      // non-member as preferredModelDbId would make routeRequest inject an
-      // off-group model and break strict pinning.
-      preferredModel = (sticky != null && groupChain.some(r => r.model_db_id === sticky)) ? sticky : undefined;
     } else {
       // Unify OFF, or an id that isn't in the catalog: legacy single-row pin.
-      const enabled = db.prepare('SELECT id FROM models WHERE model_id = ? AND enabled = 1').get(requestedModel) as { id: number } | undefined;
+      // Only pin if a provider with an enabled key actually serves this model;
+      // otherwise auto-route (e.g. Cline defaulting to 'gpt-4o' when no OpenAI/electronhub key exists).
+      const enabled = db.prepare(
+        'SELECT m.id FROM models m JOIN api_keys k ON k.platform = m.platform WHERE m.model_id = ? AND m.enabled = 1 AND k.enabled = 1 LIMIT 1',
+      ).get(requestedModel) as { id: number } | undefined;
       if (enabled) {
         preferredModel = enabled.id;
       } else {
-        const disabled = db.prepare('SELECT id FROM models WHERE model_id = ?').get(requestedModel) as { id: number } | undefined;
-        const reason = disabled ? 'is disabled' : 'is not in the catalog';
-        res.status(404).json({
-          error: {
-            message: `Model '${requestedModel}' ${reason}. Use 'auto' (or omit the 'model' field) to auto-route, or call /v1/models for the available list.`,
-            type: 'invalid_request_error',
-            code: 'model_not_found',
-          },
-          execution_id: requestGroupId,
-        });
-        return;
+        resolvedChain = resolveRoutingChain('auto');
+        strategyKey = resolvedChain.strategyKey === 'auto' ? undefined : resolvedChain.strategyKey;
+        preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionIdHeader, strategyKey), resolvedChain?.chain);
       }
     }
   } else {
