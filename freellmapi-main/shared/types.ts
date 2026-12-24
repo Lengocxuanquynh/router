@@ -106,10 +106,16 @@ export type Platform =
   // Daily-free video route; signed catalog only.
   | 'novai'
   | 'apify'
+  | 'hfspaces'
   | 'varosity'
   // Native TTS and transcription; one shared renewable monthly credit grant.
   | 'speechflow'
+  | 'cloudinary'
+  | 'nyckel'
+  | 'apiverve'
+  | 'sttai'
   | 'meldport'
+  | '60db'
   | 'rime'
   // Native speech: shared monthly credits, non-commercial Free output.
   | 'typecast'
@@ -118,8 +124,13 @@ export type Platform =
   | 'silvr'
   // Local personal BYOK TTS; shared monthly characters, watermarked Free audio.
   | 'freetts'
+  | 'replicavox'
   // Research API; chat and embeddings share a daily quota. Requests are logged.
   | 'freeinference'
+  | 'meganova'
+  | 'voidai'
+  | 'munito'
+  | 'kado'
   // Personal BYOK client; shared monthly account allowance, Telegram verification.
   | 'freemodel'
   // Hosted gateways; model rows are delivered by the signed catalog only.
@@ -454,6 +465,10 @@ export interface ApiKey {
   monthlyRequestCap?: number;
   /** Per-key monthly token cap (0 = unlimited, #1158). */
   monthlyTokenCap?: number;
+  /** Per-key provider-wide daily request cap override (0 = use env/default, #2307). */
+  dailyRequestCap?: number;
+  /** Per-key provider-wide daily token cap override (0 = use env/default, #2307). */
+  dailyTokenCap?: number;
   /** Current UTC month's successful usage against the caps above, with the
    *  ISO time of the next monthly reset. */
   monthlyUsage?: { requests: number; tokens: number; resetsAt: string };

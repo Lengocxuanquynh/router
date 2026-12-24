@@ -5,10 +5,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let rootDir = "/Users/chloe/Documents/Project/router"
     private let startScript = "/Users/chloe/Documents/Project/router/start-router-stack.sh"
     private let stopScript = "/Users/chloe/Documents/Project/router/stop-router-stack.sh"
+    private let switchCodexScript = "/Users/chloe/Documents/Project/router/switch-codex-mode.sh"
     private let launchAgentLabel = "com.chloe.router-control"
     private var launchAgentPath: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return "\(home)/Library/LaunchAgents/\(launchAgentLabel).plist"
+    }
+    private var codexConfigPath: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/.codex/config.toml"
     }
 
     private var statusItem: NSStatusItem!
@@ -23,6 +28,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var stopMenuItem: NSMenuItem!
     private var restartMenuItem: NSMenuItem!
     private var autoStartMenuItem: NSMenuItem!
+
+    private var modeFlyRouterItem: NSMenuItem!
+    private var modeFreeLLMAPIItem: NSMenuItem!
+    private var modeOpenAIItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -64,6 +73,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        let codexHeader = NSMenuItem(title: "Chế độ Codex (chọn xong Reload VS Code):", action: nil, keyEquivalent: "")
+        codexHeader.isEnabled = false
+        menu.addItem(codexHeader)
+
+        modeFlyRouterItem = NSMenuItem(title: "FlyRouter Free (DeepSeek V4.1 Flash — 1M ctx)", action: #selector(selectModeFlyRouter), keyEquivalent: "")
+        modeFlyRouterItem.target = self
+        menu.addItem(modeFlyRouterItem)
+
+        modeFreeLLMAPIItem = NSMenuItem(title: "FreeLLMAPI Router (auto — 5+ hãng miễn phí)", action: #selector(selectModeFreeLLMAPI), keyEquivalent: "")
+        modeFreeLLMAPIItem.target = self
+        menu.addItem(modeFreeLLMAPIItem)
+
+        modeOpenAIItem = NSMenuItem(title: "Codex Real (OpenAI Sign-in)", action: #selector(selectModeOpenAI), keyEquivalent: "")
+        modeOpenAIItem.target = self
+        menu.addItem(modeOpenAIItem)
+
+        menu.addItem(NSMenuItem.separator())
+
         let openFree = NSMenuItem(title: "Mở Dashboard FreeLLMAPI (3001)", action: #selector(openFreeLLMAPI), keyEquivalent: "1")
         openFree.target = self
         menu.addItem(openFree)
@@ -93,6 +120,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(quitOnly)
 
         statusItem.menu = menu
+    }
+
+    private func currentCodexMode() -> String {
+        guard let text = try? String(contentsOfFile: codexConfigPath, encoding: .utf8) else {
+            return "openai"
+        }
+        if text.contains("model_provider = \"fosta\"") { return "fosta" }
+        if text.contains("model_provider = \"flyrouter\"") { return "flyrouter" }
+        if text.contains("model_provider = \"freellmapi\"") { return "freellmapi" }
+        return "openai"
     }
 
     private func isPortOpen(_ port: UInt16) -> Bool {
@@ -168,15 +205,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopMenuItem.isEnabled = !isBusy && (freellmapiUp || nineRouterUp)
         restartMenuItem.isEnabled = !isBusy
         autoStartMenuItem.state = FileManager.default.fileExists(atPath: launchAgentPath) ? .on : .off
+
+        let mode = currentCodexMode()
+        modeFlyRouterItem.state = (mode == "flyrouter") ? .on : .off
+        modeFreeLLMAPIItem.state = (mode == "freellmapi") ? .on : .off
+        modeOpenAIItem.state = (mode == "openai") ? .on : .off
     }
 
-    private func runShell(_ script: String, completion: (() -> Void)? = nil) {
+    private func runShell(_ script: String, args: [String] = [], completion: (() -> Void)? = nil) {
         isBusy = true
         updateUI()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-            proc.arguments = [script]
+            proc.arguments = [script] + args
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = FileHandle.nullDevice
             try? proc.run()
@@ -221,6 +263,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.refreshStatus()
             }
         }
+    }
+
+    @objc private func selectModeFlyRouter() {
+        runShell(switchCodexScript, args: ["flyrouter"])
+    }
+
+    @objc private func selectModeFreeLLMAPI() {
+        runShell(switchCodexScript, args: ["freellmapi"])
+    }
+
+    @objc private func selectModeOpenAI() {
+        runShell(switchCodexScript, args: ["openai"])
     }
 
     @objc private func openFreeLLMAPI() {

@@ -23,3 +23,18 @@ for port in 3001 20128; do
     kill ${PIDS} && echo "[STOP] Stopped listener on port ${port}"
   fi
 done
+
+# Switch Codex back to real OpenAI mode (removes only the # freellmapi:start..end block, preserves [projects.*])
+CODEX_CFG="${HOME}/.codex/config.toml"
+if [ -f "${CODEX_CFG}" ] && grep -q '\[model_providers\.freellmapi\]' "${CODEX_CFG}"; then
+  /opt/homebrew/bin/node -e '
+    const fs = require("fs");
+    const p = process.env.HOME + "/.codex/config.toml";
+    let text = fs.readFileSync(p, "utf8");
+    text = text.replace(/# freellmapi:start[\s\S]*?# freellmapi:end\n*/g, "");
+    text = text.replace(/^model_provider\s*=\s*"freellmapi"\s*\n?/gm, "");
+    fs.writeFileSync(p, text.trimStart(), { mode: 0o600 });
+  '
+  echo "[CODEX] Switched ~/.codex/config.toml back to Codex Real (OpenAI auth)"
+fi
+/bin/launchctl unsetenv FREELLMAPI_API_KEY 2>/dev/null || true

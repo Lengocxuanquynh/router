@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useMemo, useCallback, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, CircleAlert, FileText, Globe, X } from 'lucide-react'
-import { apiFetch } from '@/lib/api'
+import { apiFetch, type ApiError } from '@/lib/api'
 import { buildModelOptions } from '@/lib/model-groups'
 import type { Chain } from '@/components/chain-manager'
 import { Markdown } from '@/components/markdown'
@@ -31,6 +31,8 @@ import {
   type Attachment,
 } from '@/lib/attachments'
 import { readChatStream } from '@/lib/playground-stream'
+import { rememberStoredImages, resolveImages, restoreImages, toImageRefs } from '@/lib/playground-attachments'
+import { ChatImage } from '@/components/playground/chat-image'
 import { ConversationSidebar } from '@/components/playground/conversation-sidebar'
 import { SettingsRail } from '@/components/playground/settings-rail'
 import { LiquidComposer } from '@/components/playground/liquid-composer'
@@ -70,9 +72,11 @@ import {
   autoTitle,
   createConversation,
   deleteConversation,
+  fusionReply,
   getConversation,
   listConversations,
   readActiveConversationId,
+  requestHistory,
   toStoredMessages,
   updateConversation,
   writeActiveConversationId,
@@ -162,9 +166,11 @@ function FusionTrace({ panel, judge, streaming, answerStarted }: {
               <span className="font-mono font-medium">{fusionRouteLabel(p)}</span>
               {p.status === 'failed'
                 ? <span className="ml-1.5 text-amber-600 dark:text-amber-400">{t('playground.fusionFailed')}{p.error ? `: ${p.error}` : ''}</span>
-                : p.content
-                  ? <div className="whitespace-pre-wrap opacity-80">{p.content}</div>
-                  : <span className="ml-1.5 opacity-60">…</span>}
+                : p.status === 'aborted'
+                  ? <span className="ml-1.5 opacity-60">{p.error ?? 'aborted'}</span>
+                  : p.content
+                    ? <div className="whitespace-pre-wrap opacity-80">{p.content}</div>
+                    : <span className="ml-1.5 opacity-60">…</span>}
             </div>
           ))}
           {judge && (
@@ -528,54 +534,96 @@ export default function PlaygroundPage() {
     writeActiveConversationId(id)
   }
 
+  // A failed save never costs you the answer on screen, but it must not be
+  // silent either: without this toast the chat looks saved until a reload.
+  const reportSaveFailure = (err: unknown) => {
+    console.error('[playground] could not save the conversation', err)
+    toast.error(t('playground.saveFailed'))
+  }
+
   // The id to save into, creating the row on the first message. Returns null
   // when the create failed — saving is best-effort, never something that costs
   // you the answer on screen.
   const conversationIdFor = (msgs: ChatMessage[]): Promise<number | null> => {
     if (conversationIdRef.current !== null) return Promise.resolve(conversationIdRef.current)
     if (!createRef.current) {
-      createRef.current = createConversation({
-        title: autoTitle(msgs),
+      const pending: Promise<number | null> = createConversation({
+        title: titleRef.current || autoTitle(msgs),
         messages: toStoredMessages(msgs),
         model: selectedModel,
         systemPrompt: systemPrompt.trim() || null,
       })
         .then(created => {
-          adoptConversation(created.id, created.title)
+          rememberStoredImages(created.id, msgs, created.messages)
+          // Adopt only if the page is still on the chat this create was for.
+          // "New chat" or opening another conversation clears createRef, and a
+          // late answer must not pull the user back to the one they left. The
+          // id is still returned, so saves already bound to it land there.
+          if (createRef.current === pending) adoptConversation(created.id, created.title)
           refreshConversations()
           return created.id
         })
         .catch(err => {
           // Let the next completed exchange try again rather than wedging the
           // page on one bad request.
-          createRef.current = null
-          console.error('[playground] could not create the conversation', err)
+          if (createRef.current === pending) createRef.current = null
+          reportSaveFailure(err)
           return null
         })
+      createRef.current = pending
     }
     return createRef.current
   }
 
   // Save the whole conversation — transcript, title, model, system prompt — in
   // one PUT. Called when a response FINISHES (never per delta) and on
-  // rename/clear. A failure is logged and dropped: the transcript on screen is
-  // the source of truth, and the next exchange saves it again.
-  const persistConversation = async (msgs: ChatMessage[]) => {
-    const id = await conversationIdFor(msgs)
+  // rename/clear. A failure is reported in a toast: the transcript on screen
+  // stays, and the next exchange tries the save again.
+  //
+  // `target` is the row a send was bound to when it STARTED. A reply always
+  // saves there, never into whatever conversation is open by the time it lands.
+  const persistConversation = async (msgs: ChatMessage[], target?: Promise<number | null>) => {
+    const id = await (target ?? conversationIdFor(msgs))
     if (id === null) return
     try {
-      const saved = await updateConversation(id, {
+      const write = (transcript: ChatMessage[]) => updateConversation(id, {
         // Auto-title once, from the opening question; a rename makes the title
         // non-empty for good, so it is never recomputed over.
         title: titleRef.current || autoTitle(msgs),
-        messages: toStoredMessages(msgs),
+        messages: toStoredMessages(transcript, id),
         model: selectedModel,
         systemPrompt: systemPrompt.trim() || null,
       })
+      let saved = await write(msgs)
+      // The server now stores this turn's images; later saves send references.
+      rememberStoredImages(id, msgs, saved.messages)
+      const missing = saved.missingImages ?? []
+      if (missing.length > 0) {
+        // Another tab saved this chat without an image, and it was cleaned up.
+        const restored = await Promise.all(msgs.map(async m => (
+          m.images ? { ...m, images: await restoreImages(id, m.images, missing) } : m
+        )))
+        if (toStoredMessages(restored, id).some(m => m.images?.some(src => src.startsWith('data:')))) {
+          saved = await write(restored)
+          rememberStoredImages(id, restored, saved.messages)
+        }
+      }
       if (conversationIdRef.current === id) titleRef.current = saved.title
       refreshConversations()
     } catch (err) {
-      console.error('[playground] could not save the conversation', err)
+      if (target && (err as ApiError).status === 404) {
+        // Deleted in another tab while this chat went on: keep it as a new
+        // chat, with its images, because the server deleted those too.
+        const full = await Promise.all(msgs.map(async m => (
+          m.images ? { ...m, images: await resolveImages(m.images) } : m
+        )))
+        if (conversationIdRef.current !== id) return
+        conversationIdRef.current = null
+        createRef.current = null
+        await conversationIdFor(full)
+        return
+      }
+      reportSaveFailure(err)
     }
   }
 
@@ -693,22 +741,28 @@ export default function PlaygroundPage() {
   // Read a fusion SSE stream, updating the assistant message in place as panel
   // answers + the judge arrive (additive `_fusion` frames) and the final answer
   // streams as content deltas.
-  const streamFusion = async (stream: ReadableStream<Uint8Array>, baseMessages: ChatMessage[], start: number) => {
+  const streamFusion = async (
+    stream: ReadableStream<Uint8Array>,
+    baseMessages: ChatMessage[],
+    start: number,
+    save: (msgs: ChatMessage[]) => Promise<void>,
+  ) => {
     const reader = stream.getReader()
     const dec = new TextDecoder()
     let buf = ''
     let finalContent = ''
+    let failure: string | null = null
     const panel: FusionPanelEntry[] = []
     let judge: { platform: string; model: string } | null = null
 
     // Returns the transcript it rendered, so the final flush can hand the
     // finished exchange straight to the save without rebuilding it.
     const flush = (streaming: boolean): ChatMessage[] => {
-      const next: ChatMessage[] = [...baseMessages, {
-        role: 'assistant',
-        content: finalContent,
-        meta: { latency: Date.now() - start, fusionPanel: [...panel], fusionJudge: judge, fusionStreaming: streaming },
-      }]
+      const next: ChatMessage[] = [...baseMessages, ...fusionReply(
+        finalContent,
+        { latency: Date.now() - start, fusionPanel: [...panel], fusionJudge: judge, fusionStreaming: streaming },
+        failure,
+      )]
       setMessages(next)
       return next
     }
@@ -735,7 +789,9 @@ export default function PlaygroundPage() {
           }
           flush(true)
         } else if (obj.error) {
-          finalContent = `${t('playground.errorPrefix')} ${obj.error.message}`
+          // An error bubble, not a reply: it is shown and saved as one, and
+          // never replayed to the model on the next turn.
+          failure = String(obj.error.message ?? t('common.unknownError'))
           flush(true)
         } else if (obj.choices) {
           const delta = obj.choices[0]?.delta?.content
@@ -744,7 +800,7 @@ export default function PlaygroundPage() {
       }
     }
     // The exchange is complete: one save, here, never per delta.
-    await persistConversation(flush(false))
+    await save(flush(false))
   }
 
   // Read a plain (non-fusion) OpenAI chat stream, filling the assistant bubble
@@ -758,6 +814,7 @@ export default function PlaygroundPage() {
     start: number,
     routedVia: string | null,
     fallbackAttempts: string | null,
+    save: (msgs: ChatMessage[]) => Promise<void>,
     webSearchMeta?: WebSearchMeta,
   ) => {
     const via = routedVia
@@ -799,7 +856,7 @@ export default function PlaygroundPage() {
       onError: message => { failure = message; flush(true) },
     })
     // The exchange is complete: one save, here, never per delta.
-    await persistConversation(flush(false))
+    await save(flush(false))
   }
 
   // Stage dropped/pasted/picked files. Every rejection is reported by name so a
@@ -878,8 +935,16 @@ export default function PlaygroundPage() {
     // The server row is born HERE — with the first message, not on arrival at
     // the page — so a visit that sends nothing leaves no trace in the sidebar.
     // Not awaited: the create runs alongside the completion, and every save
-    // below waits on the same memoised promise.
-    void conversationIdFor(newMessages)
+    // below waits on the same promise. It is captured now, so the reply saves
+    // into THIS conversation even if the user opens another one meanwhile.
+    const target = conversationIdFor(newMessages)
+    const save = (msgs: ChatMessage[]) => persistConversation(msgs, target)
+
+    // One controller for the whole send, web search included, so leaving the
+    // conversation (or clearing it) cancels the search as well as the answer.
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
 
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' }
@@ -897,6 +962,7 @@ export default function PlaygroundPage() {
             method: 'POST',
             headers,
             body: JSON.stringify({ query: text, max_results: 5 }),
+            signal: controller.signal,
           })
           if (!res.ok) {
             const err = await res.json().catch(() => ({ error: { message: `HTTP ${res.status}` } }))
@@ -912,18 +978,26 @@ export default function PlaygroundPage() {
             }
           }
         } catch (err) {
+          if ((err as Error)?.name === 'AbortError') throw err
           toast.error(t('search.playgroundFailed', { reason: err instanceof Error ? err.message : String(err) }))
         }
       }
 
       const isFusion = selectedModel === 'fusion'
       const sysPrompt = systemPrompt.trim()
+      // An image this chat already has on the server goes as its reference; the
+      // server puts the image back.
+      const chatId = conversationIdRef.current
+      const requestMessages = (transcript: ChatMessage[]) => [
+        ...(sysPrompt ? [{ role: 'system', content: sysPrompt }] : []),
+        ...(searchContext ? [{ role: 'system', content: searchContext }] : []),
+        ...requestHistory(transcript).map(m => ({
+          role: m.role,
+          content: toMessageContent(m.content, toImageRefs(chatId, m.images)),
+        })),
+      ]
       const body: any = {
-        messages: [
-          ...(sysPrompt ? [{ role: 'system', content: sysPrompt }] : []),
-          ...(searchContext ? [{ role: 'system', content: searchContext }] : []),
-          ...newMessages.map(m => ({ role: m.role, content: toMessageContent(m.content, m.images) })),
-        ],
+        messages: requestMessages(newMessages),
         // Only the knobs switched on in the settings rail: temperature, top_p
         // and max_tokens, spelled as /v1/chat/completions parses them. An
         // untouched rail adds nothing at all, leaving provider defaults alone.
@@ -938,17 +1012,24 @@ export default function PlaygroundPage() {
       // of after a silent minute.
       body.stream = true
 
-      abortRef.current?.abort()
-      const controller = new AbortController()
-      abortRef.current = controller
-
       const start = Date.now()
-      const res = await fetch(`${base}/v1/chat/completions`, {
+      const ask = (extra: Record<string, string> = {}) => fetch(`${base}/v1/chat/completions`, {
         method: 'POST',
-        headers,
+        headers: { ...headers, ...extra },
         body: JSON.stringify(body),
         signal: controller.signal,
       })
+      let res = await ask({ 'X-Stored-Images': 'required' })
+      const refused = res.status === 409 ? (await res.clone().json().catch(() => null))?.error : null
+      if (refused?.code === 'stored_images_missing') {
+        // The chat was deleted in another tab, and its images with it: send
+        // the ones this page still has.
+        const missing: string[] = refused.missing
+        body.messages = requestMessages(await Promise.all(newMessages.map(async m => (
+          m.images ? { ...m, images: await restoreImages(chatId, m.images, missing) } : m
+        ))))
+        res = await ask()
+      }
 
       const latency = Date.now() - start
       const routedVia = res.headers.get('X-Routed-Via')
@@ -976,12 +1057,12 @@ export default function PlaygroundPage() {
           } : {}),
         }]
         setMessages(failed)
-        await persistConversation(failed)
+        await save(failed)
         return
       }
 
       if (isFusion && res.body) {
-        await streamFusion(res.body, newMessages, start)
+        await streamFusion(res.body, newMessages, start, save)
         return
       }
 
@@ -990,7 +1071,7 @@ export default function PlaygroundPage() {
       // fall back to the buffered path rather than trusting that: a proxy in
       // front of us, or a future non-streaming route, can still hand back JSON.
       if (!isFusion && res.body && (res.headers.get('Content-Type') ?? '').includes('text/event-stream')) {
-        await streamChat(res.body, newMessages, start, routedVia, fallbackAttempts, webSearchMeta)
+        await streamChat(res.body, newMessages, start, routedVia, fallbackAttempts, save, webSearchMeta)
         return
       }
 
@@ -1022,19 +1103,19 @@ export default function PlaygroundPage() {
         },
       }]
       setMessages(answered)
-      await persistConversation(answered)
+      await save(answered)
     } catch (err: any) {
       // Clearing the chat (or leaving the page) aborts the stream on purpose —
       // that is not a failure to report, and the transcript it belonged to is
       // already gone.
-      if (err?.name === 'AbortError') return
+      if (err?.name === 'AbortError' || controller.signal.aborted) return
       const failed: ChatMessage[] = [...newMessages, {
         role: 'assistant',
         isError: true,
         content: err.message,
       }]
       setMessages(failed)
-      await persistConversation(failed)
+      await save(failed)
     } finally {
       setLoading(false)
       setTimeout(() => inputRef.current?.focus(), 0)
@@ -1134,7 +1215,7 @@ export default function PlaygroundPage() {
             <>
               {messages.map((msg, i) => {
                 const fusionPanel = msg.meta?.fusionPanel
-                const okPanel = fusionPanel?.filter(p => p.status !== 'failed') ?? []
+                const okPanel = fusionPanel?.filter(p => p.status !== 'failed' && p.status !== 'aborted') ?? []
                 // Skip an empty assistant bubble while the fusion trace is still
                 // streaming in (no final answer yet) — the trace shows below.
                 // Reasoning that arrives before the first answer token counts:
@@ -1161,7 +1242,7 @@ export default function PlaygroundPage() {
                           {msg.images && msg.images.length > 0 && (
                             <div className="mb-2 flex flex-wrap gap-1.5">
                               {msg.images.map((src, n) => (
-                                <img key={n} src={src} alt="" className="size-20 rounded-lg object-cover" />
+                                <ChatImage key={n} src={src} className="size-20 rounded-lg object-cover" />
                               ))}
                             </div>
                           )}

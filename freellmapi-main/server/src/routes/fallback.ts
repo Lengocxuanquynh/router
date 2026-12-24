@@ -3,6 +3,7 @@
  * It integrates named profiles dynamically into the fallback routing logic and aggregates
  * monthly token consumption and rate limits (RPM/RPD/TPM/TPD) across configured models.
  */
+import { getModelEgress, presentModelEgress } from '../services/model-egress.js';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
@@ -12,7 +13,7 @@ import { BANDIT_PRESETS, isValidTimezone, type RoutingStrategy } from '../servic
 import { effectiveMonthlyBudget, monthlyBudgetScore, parseBudget } from '../lib/budget.js';
 import { getModelGroups } from '../services/model-groups.js';
 import { getPenaltyInspector, clearRouterPressure } from '../services/penalty-inspector.js';
-import { getCooldownCeilingMs, setCooldownCeilingMs, MIN_COOLDOWN_CEILING_MS, MAX_COOLDOWN_CEILING_MS, dailyWindowSql } from '../services/ratelimit.js';
+import { getCooldownCeilingMs, setCooldownCeilingMs, MIN_COOLDOWN_CEILING_MS, MAX_COOLDOWN_CEILING_MS, dailyWindowSql, getMaxConcurrencyPerKey, listMaxConcurrencyPerKeyOverrides, setMaxConcurrencyPerKey, MAX_CONCURRENCY_PER_KEY_LIMIT } from '../services/ratelimit.js';
 import { getActiveProfileId } from '../services/profile-models.js';
 import { endpointScopeForBaseUrl, qualifiedModelMemberId } from '../lib/endpoint-scope.js';
 import { overriddenFieldNames } from '../services/model-state.js';
@@ -41,6 +42,10 @@ fallbackRouter.get('/routing', (_req: Request, res: Response) => {
     peakEndHour: peakHours.endHour,
     peakTimezone: peakHours.timezone,
     cooldownCeilingMs: getCooldownCeilingMs(),
+    maxConcurrencyPerKey: getMaxConcurrencyPerKey(),
+    // #2401: which providers override that cap. Read from the same table the router
+    // reads, so the UI and the routing decision agree.
+    maxConcurrencyPerKeyOverrides: listMaxConcurrencyPerKeyOverrides(),
     // Decision routing (#1354): its settings, whether a decision model is
     // usable, and since-boot picks. Present whatever the active strategy is.
     decision: getDecisionRoutingStatus(),
@@ -58,8 +63,17 @@ fallbackRouter.delete('/penalty-inspector', (_req: Request, res: Response) => {
   res.json(clearRouterPressure());
 });
 
+/**
+ * Allowed shape of a provider id inside an override map. Platform ids are lowercase
+ * slugs here, and the constraint is load-bearing rather than cosmetic: the setting key
+ * for an override is built from the name, so an unchecked name could write any setting.
+ */
+const CONCURRENCY_OVERRIDE_PLATFORM = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
 const routingSchema = z.object({
-  strategy: z.enum(['priority', 'balanced', 'smartest', 'fastest', 'reliable', 'custom', 'decision']),
+  // Optional (#2400): a PUT changes only the fields it carries, so a body with
+  // just `cooldownCeilingMs` must not need the strategy too.
+  strategy: z.enum(['priority', 'balanced', 'smartest', 'fastest', 'reliable', 'custom', 'decision']).optional(),
   // Only meaningful with strategy 'custom': the user's weight vector. Any
   // non-negative vector is accepted; setCustomWeights renormalizes to sum 1.
   weights: z.object({
@@ -80,8 +94,9 @@ const routingSchema = z.object({
   // `strategy`, which ranks MODELS — the two are set from the same form, so
   // they round-trip through the same request.
   keySelectionStrategy: z.enum(['auto', 'least-remaining', 'round-robin']).optional(),
-  // Ceiling on automatic cooldowns (#952): 1 min .. 24 h in ms, null = no cap
-  // (the escalation ladder keeps its 24h top step and 402/403 bench a day).
+  // Ceiling on automatic rate-limit cooldowns (#952): 1 min .. 24 h in ms,
+  // null = no cap (the escalation ladder keeps its 24h top step). 402/403
+  // benches last a day either way (#2400).
   cooldownCeilingMs: z.number().int()
     .min(MIN_COOLDOWN_CEILING_MS, { message: `cooldownCeilingMs must be at least ${MIN_COOLDOWN_CEILING_MS} (1 minute)` })
     .max(MAX_COOLDOWN_CEILING_MS, { message: `cooldownCeilingMs must be at most ${MAX_COOLDOWN_CEILING_MS} (24 hours)` })
@@ -91,6 +106,17 @@ const routingSchema = z.object({
   // Balanced. Saved whatever the strategy, so they can be set before switching.
   decisionModel: z.string().trim().min(1).max(200).optional(),
   decisionMinProbability: z.number().min(0).max(1).optional(),
+  // #2401: max concurrent in-flight requests per key. When set (>0), requests
+  // over the limit queue instead of failing with "rate limit" errors. 0 = unlimited.
+  // The ceiling mirrors getKeyConcurrencyPerKey's own validation so an out-of-range
+  // value is a 400 here rather than a throw further down.
+  // null forgets the stored value, so the environment variables decide again.
+  maxConcurrencyPerKey: z.number().int().min(0).max(MAX_CONCURRENCY_PER_KEY_LIMIT).nullable().optional(),
+  // Per-provider overrides of that cap: `{ groq: 1, openrouter: 5 }`. Only the named
+  // providers change; a null deletes that provider's override and a zero stores an
+  // explicit opt-out of the global cap. Platform names are validated because the
+  // setting key is built from them — an unvalidated name would write arbitrary settings.
+  maxConcurrencyPerKeyOverrides: z.record(z.string().regex(CONCURRENCY_OVERRIDE_PLATFORM), z.number().int().min(0).max(MAX_CONCURRENCY_PER_KEY_LIMIT).nullable()).optional(),
 });
 
 // PUT /routing → switch strategy. Presets are just weight vectors over the three
@@ -112,7 +138,9 @@ fallbackRouter.put('/routing', (req: Request, res: Response) => {
       return;
     }
   }
-  setRoutingStrategy(parsed.data.strategy as RoutingStrategy);
+  if (parsed.data.strategy !== undefined) {
+    setRoutingStrategy(parsed.data.strategy as RoutingStrategy);
+  }
   if (parsed.data.exploreEnabled !== undefined) {
     setExploreEnabled(parsed.data.exploreEnabled);
   }
@@ -121,6 +149,19 @@ fallbackRouter.put('/routing', (req: Request, res: Response) => {
   }
   if (parsed.data.cooldownCeilingMs !== undefined) {
     setCooldownCeilingMs(parsed.data.cooldownCeilingMs);
+  }
+  if (parsed.data.maxConcurrencyPerKey !== undefined) {
+    setMaxConcurrencyPerKey(parsed.data.maxConcurrencyPerKey);
+  }
+  if (parsed.data.maxConcurrencyPerKeyOverrides) {
+    try {
+      for (const [platform, cap] of Object.entries(parsed.data.maxConcurrencyPerKeyOverrides)) {
+        setMaxConcurrencyPerKey(cap, platform);
+      }
+    } catch (err: any) {
+      res.status(400).json({ error: { message: err?.message ?? 'Invalid per-provider concurrency cap' } });
+      return;
+    }
   }
   setDecisionRoutingSettings({ model: parsed.data.decisionModel, minProbability: parsed.data.decisionMinProbability });
   try {
@@ -153,6 +194,8 @@ fallbackRouter.put('/routing', (req: Request, res: Response) => {
     peakEndHour: peak.endHour,
     peakTimezone: peak.timezone,
     cooldownCeilingMs: getCooldownCeilingMs(),
+    maxConcurrencyPerKey: getMaxConcurrencyPerKey(),
+    maxConcurrencyPerKeyOverrides: listMaxConcurrencyPerKeyOverrides(),
   });
 });
 
@@ -357,6 +400,8 @@ fallbackRouter.get('/', (req: Request, res: Response) => {
       retiredUpstream: r.tombstone_source === 'upstream_eol',
       retiredReason: r.tombstone_source === 'upstream_eol' ? (r.tombstone_reason ?? null) : null,
       keyCount: rowKeyCount,
+      // This model's own network route (#1947), password masked; null = inherit.
+      egress: presentModelEgress(getModelEgress(db, r.model_db_id)),
     };
   }));
 });
@@ -641,10 +686,13 @@ fallbackRouter.get('/token-usage', (_req: Request, res: Response) => {
   // Total budget counts all models (both enabled and disabled — they contribute to the pool)
   const totalBudget = modelBudgets.reduce((s, m) => s + m.budget, 0);
   const totalUsed = modelBudgets.reduce((s, m) => s + m.used, 0);
+  // cappedUsed only sums usage from models that contribute to totalBudget (budget > 0)
+  const cappedUsed = modelBudgets.filter(m => m.budget > 0).reduce((s, m) => s + m.used, 0);
 
   res.json({
     totalBudget,
     totalUsed,
+    cappedUsed,
     models: modelBudgets,
   });
 });

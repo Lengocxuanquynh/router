@@ -6,7 +6,7 @@ import type {
   ChatToolCall,
   Platform,
 } from '@freellmapi/shared/types.js';
-import { BaseProvider, providerHttpError, type CompletionOptions, type KeyValidationResult } from './base.js';
+import { BaseProvider, providerHttpError, readErrorBody, type CompletionOptions, type KeyValidationResult } from './base.js';
 import { extendedBodyParams, resolveMaxTokens } from '../lib/sampling-params.js';
 import { rescueInlineToolCalls } from '../lib/tool-call-rescue.js';
 import { extractThinkFromMessage } from '../lib/think-tags.js';
@@ -17,7 +17,7 @@ import type { QuotaMetric } from '@freellmapi/shared/types.js';
 import { providerTimeoutMs } from '../lib/provider-timeout.js';
 import { isAbortLikeError } from '../lib/error-classify.js';
 import { contentToString } from '../lib/content.js';
-import { bearerAuthHeader } from '../lib/credential.js';
+import { bearerAuthHeader, isAnonymousCredential } from '../lib/credential.js';
 import { createHash } from 'node:crypto';
 
 // Shared with the media/embeddings custom-endpoint paths; re-exported so
@@ -65,6 +65,35 @@ export function isOpencodeEndpoint(baseUrl: string): boolean {
     return false;
   }
   return OPENCODE_HOST_SUFFIXES.some((d) => host === d || host.endsWith(`.${d}`));
+}
+
+/** Hosts that ARE Anthropic's own API. */
+const ANTHROPIC_HOSTS = ['api.anthropic.com'];
+
+/** The API version Anthropic's native routes require on every request. */
+export const ANTHROPIC_API_VERSION = '2023-06-01';
+
+/** Anthropic's `GET /v1/models` answers 20 models per page unless asked for
+ *  more; 1000 is the documented maximum, far above its catalog size. */
+export const ANTHROPIC_MODELS_PAGE_LIMIT = 1000;
+
+/**
+ * Whether a base URL points at Anthropic's own API. Anthropic serves an
+ * OpenAI-compatible `/v1/chat/completions`, so a custom endpoint at
+ * `https://api.anthropic.com/v1` chats fine, but `GET /v1/models` is a native
+ * route that answers 400 "anthropic-version: header is required" without that
+ * header. Health checks, model discovery and the scheduled custom-model sync
+ * all read that route, so all three failed. Gated on the host, the same way
+ * isOpencodeEndpoint gates its session header.
+ */
+export function isAnthropicEndpoint(baseUrl: string): boolean {
+  let host: string;
+  try {
+    host = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return ANTHROPIC_HOSTS.includes(host);
 }
 
 /**
@@ -155,6 +184,36 @@ export function isMaxTokensUnsupportedError(
 }
 
 /**
+ * Detect a 400 where the upstream rejects a replayed assistant
+ * `reasoning_content` as an unknown field. Groq answers `property
+ * 'reasoning_content' is unsupported` (also when reached through a relay such
+ * as SilvR, #2394), Cerebras the same with a `messages.N.assistant.` prefix,
+ * and 1min.ai `Unrecognized key: "reasoning_content"` (#2315). A message that
+ * asks for the field (DeepSeek-style "required") does not match.
+ */
+export function isReasoningReplayUnsupportedError(
+  status: number,
+  errBody: unknown,
+  fallbackText = '',
+): boolean {
+  if (status !== 400) return false;
+  const e = (errBody as { error?: { message?: unknown } } | null)?.error;
+  const rawText = [typeof e?.message === 'string' ? e.message : '', fallbackText].join(' ').toLowerCase();
+  return /reasoning_content'? is unsupported|unrecognized key:? "?reasoning_content/.test(rawText);
+}
+
+/** The messages with every assistant `reasoning_content` removed, or null when
+ * none carries one (so a retry can never repeat). Does not mutate the input. */
+function withoutReasoningReplay(messages: ChatMessage[]): ChatMessage[] | null {
+  if (!messages.some(m => m.role === 'assistant' && m.reasoning_content !== undefined)) return null;
+  return messages.map((m) => {
+    if (m.role !== 'assistant' || m.reasoning_content === undefined) return m;
+    const { reasoning_content: _reasoning, ...rest } = m;
+    return rest;
+  });
+}
+
+/**
  * Generic provider for platforms that use an OpenAI-compatible API.
  * Covers: Groq, Cerebras, NVIDIA NIM, Mistral, OpenRouter,
  * GitHub Models, Fireworks AI.
@@ -189,6 +248,7 @@ export class OpenAICompatProvider extends BaseProvider {
   /** True only for a custom endpoint whose host is Moonshot's own API; see
    * isMoonshotEndpoint(). Gates the assistant `partial` prefill flag (#1038). */
   private readonly forwardsPartial: boolean;
+  private readonly strictCustomMessages: boolean;
   /** Optional provider-reported quota endpoint (#1403). */
   private readonly quotaProbe?: QuotaProbeSpec;
 
@@ -214,6 +274,11 @@ export class OpenAICompatProvider extends BaseProvider {
     this.keyless = opts.keyless ?? false;
     this.forceSingleToolCall = opts.forceSingleToolCall ?? false;
     this.forwardsPartial = opts.platform === 'custom' && isMoonshotEndpoint(opts.baseUrl);
+    // #2315: 1min.ai rejects replay fields. Other custom hosts (including
+    // OpenCode Zen and DeepSeek) can require them on a tool follow-up.
+    let host: string | undefined;
+    try { host = new URL(opts.baseUrl).hostname; } catch { /* Invalid endpoints fail at dispatch. */ }
+    this.strictCustomMessages = opts.platform === 'custom' && (host === '1min.ai' || host === 'api.1min.ai');
     this.quotaProbe = opts.quotaProbe;
   }
 
@@ -228,6 +293,17 @@ export class OpenAICompatProvider extends BaseProvider {
   private resolveParallelToolCalls(options?: CompletionOptions): boolean | undefined {
     if (this.forceSingleToolCall && options?.tools && options.tools.length > 0) return false;
     return options?.parallel_tool_calls;
+  }
+
+  /** Headers a catalog route needs beyond the bearer. Anthropic's native
+   * `GET /models` rejects a request without `anthropic-version`, and its
+   * documented auth header is `x-api-key`, so the same key goes there too.
+   * Empty for every other endpoint. */
+  private catalogHeaders(apiKey: string): Record<string, string> {
+    if (!isAnthropicEndpoint(this.baseUrl)) return {};
+    const headers: Record<string, string> = { 'anthropic-version': ANTHROPIC_API_VERSION };
+    if (!isAnonymousCredential(apiKey)) headers['x-api-key'] = apiKey.trim();
+    return headers;
   }
 
   /** Headers the endpoint requires beyond auth. OpenCode's gateway rejects chat
@@ -312,6 +388,8 @@ export class OpenAICompatProvider extends BaseProvider {
   /** Requesty's Leanstral route rejects greedy sampling when temperature=0.
    * Omitting that value and supplying a neutral top_p keeps the caller's intent
    * deterministic enough while using the provider's supported sampling path. */
+  protected requestIdentity(_options?: CompletionOptions): Record<string, string> { return {}; }
+
   protected samplingForModel(modelId: string, options?: CompletionOptions): {
     temperature: number | undefined;
     topP: number | undefined;
@@ -339,7 +417,7 @@ export class OpenAICompatProvider extends BaseProvider {
    */
   private static readonly STRICT_PLATFORMS = new Set(['mistral', 'groq', 'cerebras']);
   private messagesForPlatform(messages: ChatMessage[], modelId: string): ChatMessage[] {
-    if (OpenAICompatProvider.STRICT_PLATFORMS.has(this.platform)) {
+    if (this.strictCustomMessages || OpenAICompatProvider.STRICT_PLATFORMS.has(this.platform)) {
       // Rebuild every message from a whitelist of keys, so `partial` and the
       // reasoning extensions never reach these platforms.
       return messages.map((m) => {
@@ -463,6 +541,7 @@ export class OpenAICompatProvider extends BaseProvider {
         tool_choice: options?.tool_choice,
         parallel_tool_calls: this.resolveParallelToolCalls(options),
         ...extendedBodyParams(this.platform, options),
+        ...this.requestIdentity(options),
         stream: false,
       }),
       // 'request' bounds: the deadline covers the body read too, so a 200
@@ -479,7 +558,7 @@ export class OpenAICompatProvider extends BaseProvider {
     });
 
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
+      const err = await readErrorBody(res);
       const rescued = this.rescueFailedGeneration(err, options);
       if (rescued) {
         console.log(`[${this.name}] Rescued ${rescued.length} inline tool call(s) from a ${res.status} tool_use_failed (#264)`);
@@ -498,6 +577,11 @@ export class OpenAICompatProvider extends BaseProvider {
       if ('max_tokens' in maxTokensField && isMaxTokensUnsupportedError(res.status, err, errText)) {
         console.log(`[${this.name}] 400 on max_tokens; retrying with max_completion_tokens (#2056)`);
         return this.chatCompletionInternal(apiKey, messages, modelId, options, quotaContext, true);
+      }
+      const withoutReplay = isReasoningReplayUnsupportedError(res.status, err, errText) ? withoutReasoningReplay(messages) : null;
+      if (withoutReplay) {
+        console.log(`[${this.name}] 400 on replayed reasoning_content; retrying without it (#2394)`);
+        return this.chatCompletionInternal(apiKey, withoutReplay, modelId, options, quotaContext, forceMaxCompletionTokens);
       }
       const retry = this.pinnedToolChoiceRetryFor(res.status, options);
       if (retry) return this.chatCompletionInternal(apiKey, messages, modelId, retry, quotaContext, forceMaxCompletionTokens);
@@ -626,6 +710,7 @@ export class OpenAICompatProvider extends BaseProvider {
         tool_choice: options?.tool_choice,
         parallel_tool_calls: this.resolveParallelToolCalls(options),
         ...extendedBodyParams(this.platform, options),
+        ...this.requestIdentity(options),
         stream: true,
         stream_options: options?.stream_options,
       }),
@@ -643,7 +728,7 @@ export class OpenAICompatProvider extends BaseProvider {
     });
 
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
+      const err = await readErrorBody(res);
       const rescued = this.rescueFailedGeneration(err, options);
       if (rescued) {
         console.log(`[${this.name}] Rescued ${rescued.length} inline tool call(s) from a ${res.status} tool_use_failed (stream, #264)`);
@@ -657,6 +742,12 @@ export class OpenAICompatProvider extends BaseProvider {
       if ('max_tokens' in maxTokensField && isMaxTokensUnsupportedError(res.status, err, errText)) {
         console.log(`[${this.name}] 400 on max_tokens; retrying with max_completion_tokens (stream, #2056)`);
         yield* this.streamChatCompletionInternal(apiKey, messages, modelId, options, quotaContext, true);
+        return;
+      }
+      const withoutReplay = isReasoningReplayUnsupportedError(res.status, err, errText) ? withoutReasoningReplay(messages) : null;
+      if (withoutReplay) {
+        console.log(`[${this.name}] 400 on replayed reasoning_content; retrying without it (stream, #2394)`);
+        yield* this.streamChatCompletionInternal(apiKey, withoutReplay, modelId, options, quotaContext, forceMaxCompletionTokens);
         return;
       }
       const retry = this.pinnedToolChoiceRetryFor(res.status, options);
@@ -733,6 +824,7 @@ export class OpenAICompatProvider extends BaseProvider {
       method: 'GET',
       headers: {
         ...this.authHeader(apiKey),
+        ...this.catalogHeaders(apiKey),
         ...this.extraHeaders,
       },
       // 'request' bounds: a catalog body that hangs mid-transfer must not
@@ -753,7 +845,12 @@ export class OpenAICompatProvider extends BaseProvider {
    *  model discovery (#488); unlike validateKey it always hits /models, never a
    *  provider-specific validateUrl, because the caller wants the catalog. */
   fetchModelCatalog(apiKey: string, quotaContext?: QuotaObservationContext): Promise<Response> {
-    return this.fetchCatalogEndpoint(this.modelsUrl, apiKey, quotaContext);
+    // Anthropic pages its catalog; ask for one page that holds all of it.
+    // modelsUrl itself stays bare, since callers strip `/models` off it.
+    const url = isAnthropicEndpoint(this.baseUrl)
+      ? `${this.modelsUrl}?limit=${ANTHROPIC_MODELS_PAGE_LIMIT}`
+      : this.modelsUrl;
+    return this.fetchCatalogEndpoint(url, apiKey, quotaContext);
   }
 
   async validateKey(apiKey: string, quotaContext?: QuotaObservationContext): Promise<KeyValidationResult> {
@@ -886,15 +983,18 @@ function normalizeChoices(data: ChatCompletionResponse): void {
     // below: a leading think block moves out of content into
     // reasoning_content. Runs before the fold so a think-only message (no
     // answer after the block) still folds back into content and is never
-    // returned as an empty assistant message.
+    // returned as an empty assistant message (except when cut off by length).
     extractThinkFromMessage(msg);
     // Fold reasoning into content if content is empty AND there are no
     // tool_calls. With tool_calls present, content=null is the correct OpenAI
     // shape; folding reasoning would confuse clients that branch on content.
     // Field naming varies by provider: Z.ai uses `reasoning_content`, Ollama
     // uses `reasoning`. Prefer `reasoning_content` when both are set.
+    // Not on finish_reason 'length': the budget ran out mid-thought, so the
+    // reasoning is a cut-off thinking trace, not an answer. Content stays
+    // empty and the route fails the turn over to another model (#2519).
     const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
-    if (!hasToolCalls && (msg.content === '' || msg.content == null)) {
+    if (!hasToolCalls && choice.finish_reason !== 'length' && (msg.content === '' || msg.content == null)) {
       const fold = (typeof msg.reasoning_content === 'string' && msg.reasoning_content.length > 0)
         ? msg.reasoning_content
         : (typeof msg.reasoning === 'string' && msg.reasoning.length > 0 ? msg.reasoning : null);
