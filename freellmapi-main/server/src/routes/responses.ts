@@ -939,23 +939,20 @@ export async function handleResponses(req: Request, res: Response): Promise<void
     if (members && members.length > 0) {
       groupChain = resolveModelGroupCandidates(members, resolved!.demotedDbIds);
       if (groupChain.length === 0) {
-        const placeholders = members.map(() => '?').join(',');
-        const anyEnabled = db.prepare(`SELECT 1 FROM models m WHERE m.id IN (${placeholders}) AND m.enabled = 1 AND NOT ${retiredUpstreamSwitchedOffSql(getActiveProfileId(db))} LIMIT 1`).get(...members);
-        const reason = anyEnabled ? 'has no providers with an enabled key' : 'is disabled';
-        res.status(400).json({
-          error: {
-            message: `Model '${routedModel}' ${reason}. Use 'auto' (or omit the 'model' field) to auto-route, or call /v1/models for the available list.`,
-            type: 'invalid_request_error',
-            code: 'model_not_found',
-          },
-        });
-        return;
+        groupChain = undefined;
+        resolvedChain = resolveRoutingChain(AUTO_MODEL_ID);
+        stickyStrategyKey = resolvedChain.strategyKey === 'auto' ? undefined : resolvedChain.strategyKey;
+        preferredModel = resolveStickyPreference(
+          getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey),
+          resolvedChain.chain,
+        );
+      } else {
+        // Read and write the group's sticky member under the same key; the
+        // success path saves under stickyStrategyKey, as on /v1/chat/completions.
+        stickyStrategyKey = routedModel;
+        const sticky = getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey);
+        preferredModel = (sticky != null && groupChain.some(r => r.model_db_id === sticky)) ? sticky : undefined;
       }
-      // Read and write the group's sticky member under the same key; the
-      // success path saves under stickyStrategyKey, as on /v1/chat/completions.
-      stickyStrategyKey = routedModel;
-      const sticky = getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey);
-      preferredModel = (sticky != null && groupChain.some(r => r.model_db_id === sticky)) ? sticky : undefined;
     } else {
       const enabled = db.prepare(
         'SELECT m.id FROM models m JOIN api_keys k ON k.platform = m.platform WHERE m.model_id = ? AND m.enabled = 1 AND k.enabled = 1 LIMIT 1',

@@ -24,15 +24,16 @@ for port in 3001 20128; do
   fi
 done
 
-# Switch Codex back to real OpenAI mode (removes only the # freellmapi:start..end block, preserves [projects.*])
+# Switch Codex back to real OpenAI mode (removes managed provider block, preserves [projects.*])
 CODEX_CFG="${HOME}/.codex/config.toml"
-if [ -f "${CODEX_CFG}" ] && grep -q '\[model_providers\.freellmapi\]' "${CODEX_CFG}"; then
+if [ -f "${CODEX_CFG}" ]; then
   /opt/homebrew/bin/node -e '
     const fs = require("fs");
     const p = process.env.HOME + "/.codex/config.toml";
     let text = fs.readFileSync(p, "utf8");
     text = text.replace(/# freellmapi:start[\s\S]*?# freellmapi:end\n*/g, "");
-    text = text.replace(/^model_provider\s*=\s*"freellmapi"\s*\n?/gm, "");
+    text = text.replace(/# codex-mode:start[\s\S]*?# codex-mode:end\n*/g, "");
+    text = text.replace(/^model_provider\s*=\s*"(freellmapi|fosta|flyrouter)"\s*\n?/gm, "");
     fs.writeFileSync(p, text.trimStart(), { mode: 0o600 });
   '
   echo "[CODEX] Switched ~/.codex/config.toml back to Codex Real (OpenAI auth)"

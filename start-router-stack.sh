@@ -20,35 +20,10 @@ if UNI_KEY="$(/usr/bin/security find-generic-password -a "$USER" -s "freellmapi-
 fi
 /bin/launchctl setenv NO_PROXY "127.0.0.1,localhost" || true
 
-# Auto-heal ~/.codex/config.toml if Codex extension ever wipes the freellmapi provider block
+# Auto-switch Codex back to FreeLLMAPI (default) when starting router unless explicitly on flyrouter
 CODEX_CFG="${HOME}/.codex/config.toml"
-if [ ! -f "${CODEX_CFG}" ] || ! grep -q '\[model_providers\.freellmapi\]' "${CODEX_CFG}"; then
-  mkdir -p "${HOME}/.codex"
-  EXISTING=""
-  [ -f "${CODEX_CFG}" ] && EXISTING="$(cat "${CODEX_CFG}")"
-  cat > "${CODEX_CFG}" <<'EOF'
-# freellmapi:start
-model = "auto"
-model_provider = "freellmapi"
-approval_policy = "on-request"
-sandbox_mode = "workspace-write"
-model_context_window = 128000
-model_auto_compact_token_limit = 40000
-tool_output_token_limit = 20000
-
-[model_providers.freellmapi]
-name = "FreeLLMAPI"
-base_url = "http://127.0.0.1:3001/v1"
-wire_api = "responses"
-env_key = "FREELLMAPI_API_KEY"
-requires_openai_auth = false
-# freellmapi:end
-
-EOF
-  if [ -n "${EXISTING}" ]; then
-    printf "%s\n" "${EXISTING}" >> "${CODEX_CFG}"
-  fi
-  chmod 600 "${CODEX_CFG}"
+if [ ! -f "${CODEX_CFG}" ] || ! grep -qE '^model_provider\s*=\s*"(freellmapi|flyrouter)"' "${CODEX_CFG}"; then
+  "${ROOT_DIR}/switch-codex-mode.sh" freellmapi || true
 fi
 
 start_9router() {
