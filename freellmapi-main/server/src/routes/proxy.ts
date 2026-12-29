@@ -1,5 +1,6 @@
 import { listSpecialists, serveSpecialist } from '../services/specialist-text.js';
 import crypto from 'crypto';
+import { resolveRequestId } from '../lib/client-context.js';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
@@ -47,7 +48,7 @@ import { enforceJsonContent } from '../lib/structured-output.js';
 import type { Platform } from '@freellmapi/shared/types.js';
 import { inferQuotaPoolKey, type QuotaObservationContext } from '../services/provider-quota.js';
 import { isUnifyEnabled, getModelGroups, resolveRequestedIdForDispatch } from '../services/model-groups.js';
-import { advertisedContextWindow, agentContextWindow, autoMaxContextWindow, buildModelListing, matchesCapabilityFilters, parseCapabilityFilters, readyNowFilter, wantsReadyOnlyListing, type CapabilityFilters, type NormalizedModel } from '../services/model-listing.js';
+import { advertisedContextWindow, agentContextWindow, autoMaxContextWindow, buildModelListing, buildProviderQualifiedModels, isModelsProviderQualifiedEnabled, matchesCapabilityFilters, parseCapabilityFilters, readyNowFilter, wantsReadyOnlyListing, type CapabilityFilters, type NormalizedModel } from '../services/model-listing.js';
 import { buildCodexCatalog } from '../services/codex-catalog.js';
 import { claudeFamilyDiscoveryEntries, resolveListedClaudeAlias } from '../services/anthropic-map.js';
 import { compressRequest, formatCompressionHeader } from '../services/compression/pipeline.js';
@@ -117,10 +118,7 @@ function quotaContextForRoute(route: RouteResult, endpoint: string): QuotaObserv
 }
 
 export function getRequestGroupId(req: Request): string {
-  const raw = req.headers['x-request-id'];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  const trimmed = value?.trim();
-  return trimmed || crypto.randomUUID();
+  return resolveRequestId(req);
 }
 
 function shortRequestId(requestId: string): string {
@@ -381,6 +379,22 @@ proxyRouter.get('/models', (req: Request, res: Response) => {
     });
     return;
   }
+  let providerQualified = isModelsProviderQualifiedEnabled();
+  if (req.query.provider_qualified !== undefined) {
+    const rawPq = String(req.query.provider_qualified).toLowerCase();
+    if (rawPq !== 'true' && rawPq !== 'false') {
+      res.status(400).json({
+        error: {
+          message: 'provider_qualified must be true or false',
+          type: 'invalid_request_error',
+          code: 'invalid_value',
+          param: 'provider_qualified',
+        },
+      });
+      return;
+    }
+    providerQualified = rawPq === 'true';
+  }
 
   res.json({
     object: 'list',
@@ -392,6 +406,7 @@ proxyRouter.get('/models', (req: Request, res: Response) => {
       executionStatus: es,
       readyOnly: wantsReadyOnlyListing(req.query),
       capabilities: capabilities.filters,
+      providerQualified,
     }),
   });
 });
@@ -409,11 +424,13 @@ proxyRouter.get('/codex/models', (req, res) => {
 // Without it, `client.models.retrieve(id)` and every gateway that validates a
 // model id before routing (LiteLLM proxy config checks, OpenAI Agents SDK
 // model caps, eval harnesses) answers 404 even though chat completions for
-// the same id work fine. Served from the SAME builder as the list, so what a
-// client lists is byte-for-byte what it retrieves; unknown ids get OpenAI's
-// error shape (type: invalid_request_error). The id may itself contain
-// slashes (openrouter-style ids): the wildcard capture rejoins them, and a
-// URL-encoded %2F arrives decoded through Express's plain :id capture.
+// the same id work fine. Listed ids return the listed entry byte-for-byte;
+// a routable member id / platform pin / compat alias falls back to the
+// owning group's listed entry so retrieve agrees with chat (#2591). Unknown
+// ids get OpenAI's error shape (type: invalid_request_error). The id may
+// itself contain slashes (openrouter-style ids): the wildcard capture
+// rejoins them, and a URL-encoded %2F arrives decoded through Express's
+// plain :id capture.
 const MODEL_RETRIEVE_MAX_ID_LEN = 300;
 proxyRouter.get(['/models/:id', '/models/*rest'], (req: Request, res: Response) => {
   if (!requireInferenceAuth(req, res)) return;
@@ -428,7 +445,7 @@ proxyRouter.get(['/models/:id', '/models/*rest'], (req: Request, res: Response) 
     });
     return;
   }
-  const entry = buildCatalogEntries().find(m => m.id === id);
+  const entry = findCatalogEntryForRetrieve(id);
   if (!entry) {
     res.status(404).json({
       error: { message: `Model not found: ${id}`, type: 'invalid_request_error', code: 'model_not_found', param: 'id' },
@@ -437,6 +454,46 @@ proxyRouter.get(['/models/:id', '/models/*rest'], (req: Request, res: Response) 
   }
   res.json({ ...entry, object: 'model' });
 });
+
+function maybeDecodeModelId(id: string): string | null {
+  if (!/%[0-9A-Fa-f]{2}/.test(id)) return null;
+  try {
+    const decoded = decodeURIComponent(id);
+    return decoded !== id ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * models.retrieve: the listed id first (byte-for-byte with GET /v1/models),
+ * then the same selectors chat completions already dispatch on — a member's
+ * raw `model_id`, `platform:model_id`, a qualified member id, or a group's
+ * compatibility alias. A match returns the owning group's listed entry so
+ * retrieve and chat agree on every routable id (#2591).
+ */
+function findCatalogEntryForRetrieve(id: string): Record<string, unknown> | undefined {
+  const entries = buildCatalogEntries({ providerQualified: isModelsProviderQualifiedEnabled() });
+  const decoded = maybeDecodeModelId(id);
+  return lookupCatalogEntry(entries, id)
+    ?? (decoded ? lookupCatalogEntry(entries, decoded) : undefined);
+}
+
+function lookupCatalogEntry(
+  entries: Array<Record<string, unknown>>,
+  id: string,
+): Record<string, unknown> | undefined {
+  const exact = entries.find(m => m.id === id);
+  if (exact) return exact;
+
+  const groups = getModelGroups();
+  const resolved = resolveRequestedIdForDispatch(id, groups);
+  // A pin on a provider that is off: chat refuses it, so the lookup does too.
+  if (!resolved || resolveModelGroupCandidates(resolved.memberDbIds, resolved.demotedDbIds).length === 0) return undefined;
+  const owner = groups.find(g => g.members.some(m => m.model_db_id === resolved.memberDbIds[0]));
+  if (!owner) return undefined;
+  return entries.find(m => m.id === owner.canonicalId);
+}
 
 // The whole OpenAI-shaped /v1/models body, as one array of entries: the two
 // router entries (`auto`, `fusion`), the Claude-family discovery aliases (#880),
@@ -461,9 +518,15 @@ function buildCatalogEntries(filters: {
   executionStatus?: NormalizedModel['executionStatus'];
   readyOnly?: boolean;
   capabilities?: CapabilityFilters;
+  providerQualified?: boolean;
 } = {}): Array<Record<string, unknown>> {
   const { models: allListed, autoContextWindow } = buildModelListing();
-  const listed = filters.onlyAvailable ? allListed.filter(m => m.available === 1) : allListed;
+  const qualifiedPool = filters.providerQualified ? buildProviderQualifiedModels() : [];
+  const listedIdsBase = new Set(allListed.map(m => m.id));
+  const combinedBase = filters.providerQualified
+    ? [...allListed, ...qualifiedPool.filter(m => !listedIdsBase.has(m.id))]
+    : allListed;
+  const listed = filters.onlyAvailable ? combinedBase.filter(m => m.available === 1) : combinedBase;
   const readyNow = filters.readyOnly ? readyNowFilter() : null;
 
   // Named fallback chains (#960/#895): every user-defined profile is exposed
@@ -1194,6 +1257,8 @@ const ImageBody = z.object({
     z.string().min(1).max(16 * 1024 * 1024),
     z.array(z.string().min(1).max(16 * 1024 * 1024)).min(1).max(4),
   ]).optional(),
+  // Inpainting mask for a source image: one input in the same accepted forms.
+  mask: z.string().min(1).max(16 * 1024 * 1024).optional(),
   response_format: z.enum(['url', 'b64_json']).optional(),
 });
 
@@ -1213,12 +1278,19 @@ function mediaErrorType(status: number): string {
   return 'server_error';
 }
 
+function isDirectOwner(req: Request, auth: ResolvedAuth) {
+  return auth.kind === 'unified' && isLoopbackRequest(req)
+    && /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(req.headers.host ?? '')
+    && !Object.keys(req.headers).some(h => /^(?:forwarded|x-forwarded-.*|x-real-ip|via|cf-connecting-ip|true-client-ip)$/i.test(h));
+}
+
 proxyRouter.post('/images/generations', async (req: Request, res: Response) => {
-  if (!requireInferenceAuth(req, res)) return;
+  const auth = requireInferenceAuth(req, res);
+  if (!auth) return;
   const parsed = ImageBody.safeParse(req.body);
   if (!parsed.success) {
-    const message = parsed.error.issues.some(i => i.path[0] === 'image')
-      ? 'Invalid request: `image` must be a non-empty string or an array of 1 to 4 non-empty strings'
+    const message = parsed.error.issues.some(i => i.path[0] === 'image' || i.path[0] === 'mask')
+      ? 'Invalid request: `image` must be a non-empty string or an array of 1 to 4 non-empty strings, `mask` a single non-empty string'
       : 'Invalid request: `prompt` is required';
     res.status(400).json({ error: { message, type: 'invalid_request_error' } });
     return;
@@ -1230,7 +1302,8 @@ proxyRouter.post('/images/generations', async (req: Request, res: Response) => {
     const result = await runImageGeneration(parsed.data.model, {
       prompt: parsed.data.prompt, n: parsed.data.n, size: parsed.data.size,
       image: parsed.data.image === undefined ? undefined : [parsed.data.image].flat(),
-    }, clientAbort.signal, parsed.data.response_format ?? 'url');
+      mask: parsed.data.mask,
+    }, clientAbort.signal, parsed.data.response_format ?? 'url', isDirectOwner(req, auth));
     res.json({
       created: Math.floor(Date.now() / 1000),
       data: result.images,
@@ -1325,9 +1398,7 @@ proxyRouter.post('/audio/speech', async (req: Request, res: Response) => {
   }
   try {
     // Never let a profile, forwarded request, or user-supplied body flag opt in.
-    const personal = auth.kind === 'unified' && isLoopbackRequest(req)
-      && /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(req.headers.host ?? '')
-      && !Object.keys(req.headers).some(h => /^(?:forwarded|x-forwarded-.*|x-real-ip|via|cf-connecting-ip|true-client-ip)$/i.test(h));
+    const personal = isDirectOwner(req, auth);
     const result = await runSpeech(parsed.data.model, {
       input: parsed.data.input, voice: parsed.data.voice, format: parsed.data.response_format,
     }, personal);
@@ -2683,6 +2754,8 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     if (members && members.length > 0) {
       groupChain = resolveModelGroupCandidates(members, resolved!.demotedDbIds);
       if (groupChain.length === 0) {
+        // No enabled key serves any member of this model group (e.g. Cline sending default 'gpt-4o').
+        // Fall back to 'auto' so the active healthy pool handles the request instead of failing 503.
         groupChain = undefined;
         resolvedChain = resolveRoutingChain('auto');
         strategyKey = resolvedChain.strategyKey === 'auto' ? undefined : resolvedChain.strategyKey;
@@ -2691,9 +2764,15 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
         stickyStrategyKey = requestedModel;
         strictPinnedModel = requestedModel;
         const sticky = getStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey);
+        // Only prefer the sticky member if it's actually IN this group — passing a
+        // non-member as preferredModelDbId would make routeRequest inject an
+        // off-group model and break strict pinning.
         preferredModel = (sticky != null && groupChain.some(r => r.model_db_id === sticky)) ? sticky : undefined;
       }
     } else {
+      // Unify OFF, or an id that isn't in the catalog: legacy single-row pin.
+      // Only pin if a provider with an enabled key actually serves this model;
+      // otherwise auto-route (e.g. Cline defaulting to 'gpt-4o' when no OpenAI/electronhub key exists).
       const enabled = db.prepare(
         'SELECT m.id FROM models m JOIN api_keys k ON k.platform = m.platform WHERE m.model_id = ? AND m.enabled = 1 AND k.enabled = 1 LIMIT 1',
       ).get(requestedModel) as { id: number } | undefined;

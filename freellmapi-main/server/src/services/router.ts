@@ -17,8 +17,9 @@ import {
   type KeySlotWait,
   acquireLease,
   releaseLease,
-  getSoonestCooldownExpiry,
   getPausedKeysSummary,
+  summarizePausedRoutes,
+  type PausedRoute,
   modelWindowUsedFraction,
 } from './ratelimit.js';
 import {
@@ -39,7 +40,7 @@ import { applyModelWeightOverride, getModelWeightOverrides } from './model-weigh
 import { modelsWithOverriddenField, retiredUpstreamSwitchedOffSql } from './model-state.js';
 import { parseBudget } from '../lib/budget.js';
 import { platformDropsResponseFormat } from '../lib/sampling-params.js';
-import { passesContextWindowFloor } from '../lib/min-context-window.js';
+import { minContextWindowFloor, passesContextWindowFloor } from '../lib/min-context-window.js';
 import { isUnifyEnabled, getModelGroups, resolveRequestedIdForDispatch } from './model-groups.js';
 import { getActiveProfileId } from './profile-models.js';
 import { getClientContext } from '../lib/client-context.js';
@@ -51,6 +52,7 @@ import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
 import { getKeyQuotaHeadroom, inferQuotaPoolKey } from './provider-quota.js';
 import type { BaseProvider } from '../providers/base.js';
 import type { Platform } from '@freellmapi/shared/types.js';
+import { effectiveGoogleTarget } from '../lib/google-aliases.js';
 import type { Db } from '../db/types.js';
 
 class RouteError extends Error {
@@ -61,10 +63,14 @@ class RouteError extends Error {
   // synchronous "all exhausted" throw, where NO upstream was tried and nothing
   // else logs WHY the pool was empty (issue _1: opaque routing_error 429).
   diagnostics?: string[];
-  constructor(message: string, status: number, diagnostics?: string[]) {
+  // The routes this request could have used but for a cooldown, so the error
+  // counts those keys only and not every paused key in the pool (#2653).
+  pausedRoutes?: PausedRoute[];
+  constructor(message: string, status: number, diagnostics?: string[], pausedRoutes?: PausedRoute[]) {
     super(message);
     this.status = status;
     this.diagnostics = diagnostics;
+    this.pausedRoutes = pausedRoutes;
   }
 }
 
@@ -107,14 +113,14 @@ export function formatRelativeReturnTime(resumeAtMs: number | null | undefined, 
 export function formatPausedKeysMessage(
   pausedKeyCount: number,
   soonestResumeAtMs: number | null | undefined,
-  opts?: { now?: number; prefix?: string; timedOut?: boolean; budgetMs?: number; allReturnSameMinute?: boolean },
+  opts?: { now?: number; prefix?: string; note?: string; timedOut?: boolean; budgetMs?: number; allReturnSameMinute?: boolean },
 ): string {
   const eta = formatRelativeReturnTime(soonestResumeAtMs, opts?.now);
   const prefix = opts?.prefix ? `${opts.prefix} ` : '';
   const budgetNote = opts?.timedOut && opts.budgetMs
     ? ` (retry time budget ${Math.round(opts.budgetMs / 1000)}s exceeded)`
     : '';
-  const action = 'Add keys from more providers in Keys.';
+  const action = `${opts?.note ? `${opts.note} ` : ''}Add keys from more providers in Keys.`;
 
   if (pausedKeyCount === 1) {
     const first = eta
@@ -137,6 +143,8 @@ export function formatPausedKeysMessage(
 }
 
 const EXHAUSTION_ADVICE = 'Add more API keys or wait for rate limits to reset.';
+/** Waiting does not help here (#2596). */
+const NO_KEY_ADVICE = 'Turn on or add an API key for it on the Keys page.';
 
 // Roll the per-model diagnostics (see RouteError.diagnostics) up into a short,
 // client-safe summary so an exhausted caller learns WHY the pool was empty
@@ -172,7 +180,7 @@ export function summarizeExhaustion(
     else if (l.includes('no tool-calling support')) bump('model lacks tool-calling');
     else if (l.includes('drops response_format')) bump('platform cannot honor response_format');
     else if (/ruled out|already-failed/.test(l)) bump('failed earlier this request');
-    else if (/cooldown|rpm|rpd|tpm|tpd|provider-daily-cap/.test(l)) bump('rate-limited or on cooldown');
+    else if (/cooldown|rpm|rpd|tpm|tpd|provider-daily-(?:token-)?cap|provider-minute-cap/.test(l)) bump('rate-limited or on cooldown');
     else bump('unavailable');
   }
   // Most actionable buckets first.
@@ -189,7 +197,8 @@ export function summarizeExhaustion(
   ];
   const parts = order.filter(b => counts[b]).map(b => `${counts[b]} ${b}`);
   const total = diag.length;
-  return `All models exhausted: ${total} route${total === 1 ? '' : 's'} checked (${parts.join(', ')}). ${EXHAUSTION_ADVICE}${etaSuffix}${keylessSuffix}`;
+  const advice = counts['no usable key configured'] === total ? NO_KEY_ADVICE : EXHAUSTION_ADVICE;
+  return `All models exhausted: ${total} route${total === 1 ? '' : 's'} checked (${parts.join(', ')}). ${advice}${etaSuffix}${keylessSuffix}`;
 }
 
 interface KeyRow {
@@ -252,6 +261,12 @@ export interface ChainRow {
    * query, and without widening routeRequest's signature.
    */
   profile_strategy?: string | null;
+  /**
+   * Optional routing tier (#2557). When present, the chain is outer-sorted by
+   * tier rank and only then by the active strategy inside the tier.
+   */
+  tier_id?: number | null;
+  tier_rank?: number | null;
 }
 
 export interface RouteResult {
@@ -1233,12 +1248,12 @@ interface ScoredEntry {
 // capacity. `monthlyUsedTokens` is already summed across all keys, so budget
 // must scale to match or the headroom guardrail damps a multi-key model to the
 // floor after just one account's worth of tokens.
-function usableKeyCountsByPlatform(db: Db): Map<string, number> {
+function usableKeyCountsByPlatform(db: Db, fresh = false): Map<string, number> {
   // Per-request GROUP BY on api_keys; only changes on key writes. Real-time
   // correctness is backed by selectKeyForModel's live per-key checks — a stale
   // count can at worst walk one extra candidate, never route to a dead key.
   // ponytail: 5s TTL instead of write-point invalidation; per-write hooks if that ever matters.
-  if (cachesEnabled() && keyCountsCache && keyCountsCache.db === db && Date.now() - keyCountsCache.at < KEY_COUNTS_TTL_MS) {
+  if (!fresh && cachesEnabled() && keyCountsCache && keyCountsCache.db === db && Date.now() - keyCountsCache.at < KEY_COUNTS_TTL_MS) {
     return keyCountsCache.map;
   }
   const rows = db.prepare(
@@ -1351,6 +1366,16 @@ export function applyReliabilityFloor(chain: ChainRow[]): ChainRow[] {
   return kept.length > 0 ? kept : chain;
 }
 
+/** Rank of a row's routing tier (#2557); untiered rows are the last tier. */
+const tierRank = (e: ChainRow): number => e.tier_rank ?? Number.MAX_SAFE_INTEGER;
+
+/** Move a row to the front of its own tier: the front of the chain when the
+ *  chain has no tiers. */
+function moveToTierFront(chain: ChainRow[], idx: number): void {
+  const front = chain.findIndex(e => tierRank(e) >= tierRank(chain[idx]));
+  chain.splice(front, 0, ...chain.splice(idx, 1));
+}
+
 /**
  * Order the enabled fallback chain for routing.
  *  - 'priority' strategy → legacy manual order + 429 penalty (unchanged).
@@ -1368,7 +1393,10 @@ function orderChain(chain: ChainRow[], strategy: RoutingStrategy, sampled = true
   // Tier first, always: it is the one ordering input that score must not be able
   // to override (see ChainRow.match_tier). Zero for every chain built anywhere
   // else, so this is a no-op outside slug-fallback resolution.
-  const tier = (e: ChainRow) => e.match_tier ?? 0;
+  const matchTier = (e: ChainRow) => e.match_tier ?? 0;
+  // Optional routing tiers (#2557) outer-sort the chain. Untiered rows (and
+  // chains with no tiers at all) have no tier_rank and fall to the catch-all
+  // tier at the end. Tiers always win over match_tier and score.
   let weights = weightsFor(strategy);
   if (!weights) {
     // Legacy priority mode: manual chain order + the 429/failure penalty,
@@ -1402,7 +1430,7 @@ function orderChain(chain: ChainRow[], strategy: RoutingStrategy, sampled = true
       .map((e, i) => ({ e, i }))
       .sort((a, b) => a.e.priority - b.e.priority || a.i - b.i)
       .map(({ e, i }, rank) => ({ e, i, eff: rank + 1 + getPenalty(e.model_db_id) }))
-      .sort((a, b) => tier(a.e) - tier(b.e) || a.eff - b.eff || a.e.priority - b.e.priority || a.i - b.i)
+      .sort((a, b) => tierRank(a.e) - tierRank(b.e) || matchTier(a.e) - matchTier(b.e) || a.eff - b.eff || a.e.priority - b.e.priority || a.i - b.i)
       .map(x => x.e);
   }
 
@@ -1430,7 +1458,7 @@ function orderChain(chain: ChainRow[], strategy: RoutingStrategy, sampled = true
     .map(e => ({ e, s: scoreChainEntry(e, weights, intelMin, intelMax, sampled, keyCounts, headroomCfg).score }))
     // Higher score first WITHIN a tier; manual priority breaks ties so the chain
     // still matters.
-    .sort((a, b) => tier(a.e) - tier(b.e) || b.s - a.s || a.e.priority - b.e.priority)
+    .sort((a, b) => tierRank(a.e) - tierRank(b.e) || matchTier(a.e) - matchTier(b.e) || b.s - a.s || a.e.priority - b.e.priority)
     .map(x => x.e);
 }
 
@@ -1502,6 +1530,7 @@ function getActiveChain(db: Db): ChainRow[] {
     rows = db.prepare(`
       SELECT pm.model_db_id, pm.priority, pm.enabled,
              p.routing_strategy AS profile_strategy,
+             pm.tier_id, rt.rank AS tier_rank,
              m.platform, m.model_id, m.display_name, m.intelligence_rank,
              m.size_label, m.monthly_token_budget,
              m.rpm_limit, m.rpd_limit, m.tpm_limit, m.tpd_limit, m.supports_vision,
@@ -1509,6 +1538,7 @@ function getActiveChain(db: Db): ChainRow[] {
       FROM profile_models pm
       JOIN models m ON m.id = pm.model_db_id AND m.enabled = 1
       JOIN profiles p ON p.id = pm.profile_id
+      LEFT JOIN routing_tiers rt ON rt.id = pm.tier_id
       WHERE pm.profile_id = ?
       ORDER BY pm.priority ASC
     `).all(profileId) as ChainRow[];
@@ -1536,6 +1566,7 @@ function getChainByProfileName(db: Db, name: string): ChainRow[] | null {
   return db.prepare(`
     SELECT pm.model_db_id, pm.priority, pm.enabled,
            p.routing_strategy AS profile_strategy,
+           pm.tier_id, rt.rank AS tier_rank,
            m.platform, m.model_id, m.display_name, m.intelligence_rank,
            m.size_label, m.monthly_token_budget,
            m.rpm_limit, m.rpd_limit, m.tpm_limit, m.tpd_limit, m.supports_vision,
@@ -1543,6 +1574,7 @@ function getChainByProfileName(db: Db, name: string): ChainRow[] | null {
     FROM profile_models pm
     JOIN models m ON m.id = pm.model_db_id AND m.enabled = 1
     JOIN profiles p ON p.id = pm.profile_id
+    LEFT JOIN routing_tiers rt ON rt.id = pm.tier_id
     WHERE pm.profile_id = ?
     ORDER BY pm.priority ASC
   `).all(profile.id) as ChainRow[];
@@ -1615,16 +1647,32 @@ export function resolveRoutingChain(modelString: string | undefined): ResolvedCh
     return { chain: activeChainOrThrow(db), strategyKey: 'auto' };
   }
 
+  // A named profile wins over a sort alias so `auto:reliable` (and
+  // `auto:fast`, `auto:smart`, …) can address a chain of that name — the
+  // alias table used to short-circuit first and skip the chain's models,
+  // priorities, and routing tiers (#2699). No matching profile: fall
+  // through to GLOBAL_SORT_ALIASES as before.
+  const chain = getChainByProfileName(db, suffix);
+  if (chain) {
+    const enabledModels = chain.filter(e => e.enabled);
+    if (enabledModels.length === 0) {
+      const err = new Error(`Profile '${suffix}' has no enabled models. Add models to this profile in the dashboard.`) as any;
+      err.status = 400;
+      throw err;
+    }
+    return { chain, strategyKey: `auto:${suffix}` };
+  }
+
   const globalAxis = GLOBAL_SORT_ALIASES[suffix];
   if (globalAxis) {
-    const chain = getChainByGlobalSort(db, globalAxis);
-    if (chain.length === 0) {
+    const sorted = getChainByGlobalSort(db, globalAxis);
+    if (sorted.length === 0) {
       const err = new Error(`No enabled models available for global sort '${suffix}'`) as any;
       err.status = 400;
       throw err;
     }
     return {
-      chain,
+      chain: sorted,
       strategyKey: `auto:${globalAxis}`,
       // The caller must score this chain under the alias's preset, not the
       // global one — see ResolvedChain.strategyOverride (#1628).
@@ -1632,21 +1680,9 @@ export function resolveRoutingChain(modelString: string | undefined): ResolvedCh
     };
   }
 
-  const chain = getChainByProfileName(db, suffix);
-  if (!chain) {
-    const err = new Error(`Profile '${suffix}' not found. Use 'auto' for the default profile, or call /v1/models for available options.`) as any;
-    err.status = 400;
-    throw err;
-  }
-
-  const enabledModels = chain.filter(e => e.enabled);
-  if (enabledModels.length === 0) {
-    const err = new Error(`Profile '${suffix}' has no enabled models. Add models to this profile in the dashboard.`) as any;
-    err.status = 400;
-    throw err;
-  }
-
-  return { chain, strategyKey: `auto:${suffix}` };
+  const err = new Error(`Profile '${suffix}' not found. Use 'auto' for the default profile, or call /v1/models for available options.`) as any;
+  err.status = 400;
+  throw err;
 }
 
 // Weights for the in-model key score (#580). Reliability dominates: the point
@@ -1756,11 +1792,61 @@ function cachedDecrypt(keyId: number, ct: string, iv: string, authTag: string): 
  */
 export const NO_KEY_QUEUE = 'no-key-queue';
 
+/**
+ * What one pass over the models reads for every model, read once. The walk is
+ * synchronous, so nothing else can change these rows while it runs, and the
+ * next request reads them again: no staleness, and no four queries per model
+ * (0.5 s of blocked event loop on a 7,000-model chain, #2600).
+ */
+interface WalkReads {
+  floor?: number | null;
+  platformKeys: Map<string, KeyRow[]>;
+  endpointKeys: Map<number, Set<number>>;
+}
+let walkReads: WalkReads | null = null;
+
+/** Run a synchronous pass over many models with one shared set of reads. */
+export function withWalkReads<T>(pass: () => T): T {
+  if (walkReads) return pass();
+  walkReads = { platformKeys: new Map(), endpointKeys: new Map() };
+  try {
+    return pass();
+  } finally {
+    walkReads = null;
+  }
+}
+
+function contextWindowFloor(): number | null {
+  if (!walkReads) return minContextWindowFloor();
+  if (walkReads.floor === undefined) walkReads.floor = minContextWindowFloor();
+  return walkReads.floor;
+}
+
+function usableKeysForPlatform(db: Db, platform: string): KeyRow[] {
+  let keys = walkReads?.platformKeys.get(platform);
+  if (!keys) {
+    keys = db.prepare(
+      "SELECT * FROM api_keys WHERE platform = ? AND enabled = 1 AND status IN ('healthy', 'unknown')"
+    ).all(platform) as KeyRow[];
+    walkReads?.platformKeys.set(platform, keys);
+  }
+  return keys;
+}
+
+function endpointKeyIdsFor(db: Db, keyId: number): Set<number> {
+  let ids = walkReads?.endpointKeys.get(keyId);
+  if (!ids) {
+    ids = customEndpointKeyIds(db, keyId);
+    walkReads?.endpointKeys.set(keyId, ids);
+  }
+  return ids;
+}
+
 /** `atCap` collects this model when a key is free in every way except its
  *  concurrency cap; `queue` takes such a key anyway, with a wait attached. */
 function selectKeyForModel(
   entry: ChainRow, estimatedTokens: number, skipKeys?: Set<string>, diag?: string[],
-  { atCap, queue = false }: { atCap?: Set<ChainRow>; queue?: boolean } = {},
+  { atCap, queue = false, pausedRoutes }: { atCap?: Set<ChainRow>; queue?: boolean; pausedRoutes?: PausedRoute[] } = {},
 ): RouteResult | null {
   const db = getDb();
   const label = `${entry.platform}/${entry.model_id}`;
@@ -1779,12 +1865,23 @@ function selectKeyForModel(
     return null;
   }
 
-  const allKeys = db.prepare(
-    "SELECT * FROM api_keys WHERE platform = ? AND enabled = 1 AND status IN ('healthy', 'unknown')"
-  ).all(entry.platform) as KeyRow[];
+  let allKeys = usableKeysForPlatform(db, entry.platform);
   if (allKeys.length === 0) {
     diag?.push(`${label}: no enabled+healthy key for platform`);
     return null;
+  }
+
+  // A custom model belongs to exactly one endpoint (#212), but an endpoint can
+  // hold several credentials — so the pool is every key on the same base_url,
+  // rotated like any other platform's keys (#619). Legacy rows (key_id NULL)
+  // keep the old any-key match.
+  if (entry.platform === 'custom' && entry.key_id != null) {
+    const endpointKeyIds = endpointKeyIdsFor(db, entry.key_id);
+    allKeys = allKeys.filter(k => endpointKeyIds.has(k.id));
+    if (allKeys.length === 0) {
+      diag?.push(`${label}: no enabled+healthy key for its endpoint`);
+      return null;
+    }
   }
 
   // Scoped keys (#657) are dropped before the walk: a key whose model scope
@@ -1837,14 +1934,6 @@ function selectKeyForModel(
     }
   }
 
-  // A custom model belongs to exactly one endpoint (#212), but an endpoint can
-  // hold several credentials — so the pool is every key on the same base_url,
-  // rotated like any other platform's keys (#619). Legacy rows (key_id NULL)
-  // keep the old any-key match.
-  const endpointKeyIds = entry.platform === 'custom' && entry.key_id != null
-    ? customEndpointKeyIds(db, entry.key_id)
-    : null;
-
   /**
    * Builds the route for a key that has cleared every gate. The concurrency decision is
    * made here, once: the lease takes a slot when the key has room, and otherwise the route
@@ -1857,6 +1946,7 @@ function selectKeyForModel(
     } catch {
       db.prepare("UPDATE api_keys SET status = 'error', last_checked_at = datetime('now') WHERE id = ?")
         .run(key.id);
+      walkReads?.platformKeys.delete(entry.platform);
       note('decrypt-error');
       return null;
     }
@@ -1903,12 +1993,16 @@ function selectKeyForModel(
     const key = ranked ? ranked[attempt] : keys[idx % keys.length];
     idx++;
 
-    if (endpointKeyIds && !endpointKeyIds.has(key.id)) { note('custom-key-mismatch'); continue; }
-
     const skipId = `${entry.platform}:${entry.model_id}:${key.id}`;
-    if (skipKeys?.has(skipId)) { note('already-failed-this-request'); continue; }
+    const route = { platform: entry.platform, modelId: entry.model_id, keyId: key.id };
+    if (skipKeys?.has(skipId)) {
+      pausedRoutes?.push(route); // It counts only if the failure put it on a cooldown.
+      note('already-failed-this-request');
+      continue;
+    }
 
     if (isOnCooldown(entry.platform, entry.model_id, key.id)) {
+      pausedRoutes?.push(route);
       // APINex's required website visit is not a spent token or RPM budget.
       // Preserve this reason in zero-attempt routing diagnostics so DSH can
       // show actionable instructions even after the initial 402 was benched.
@@ -1939,8 +2033,8 @@ function selectKeyForModel(
       continue;
     }
 
-    const route = claimKey(key);
-    if (route) return route;
+    const claimed = claimKey(key);
+    if (claimed) return claimed;
   }
 
   // No usable key for this model. Advance the round-robin index anyway so we
@@ -1979,14 +2073,12 @@ export function hasOtherUsableKey(modelDbId: number, excludingKeyId: number, ski
   if (!m) return false;
 
   const limits = { rpm: m.rpm_limit, rpd: m.rpd_limit, tpm: m.tpm_limit, tpd: m.tpd_limit };
-  const keys = db.prepare(
-    "SELECT id, model_scope_json FROM api_keys WHERE platform = ? AND enabled = 1 AND status IN ('healthy', 'unknown')"
-  ).all(m.platform) as { id: number; model_scope_json: string | null }[];
+  const keys = usableKeysForPlatform(db, m.platform);
 
   // Keys of the model's own custom endpoint (#212, #619); a key belonging to a
   // DIFFERENT endpoint cannot serve it, so it doesn't count as an alternative.
   const endpointKeyIds = m.platform === 'custom' && m.key_id != null
-    ? customEndpointKeyIds(db, m.key_id)
+    ? endpointKeyIdsFor(db, m.key_id)
     : null;
 
   for (const k of keys) {
@@ -2041,12 +2133,10 @@ export function routableKeyIdsForModel(modelDbId: number): number[] {
     .get(modelDbId) as { platform: string; model_id: string; key_id: number | null } | undefined;
   if (!m) return [];
 
-  const keys = db.prepare(
-    "SELECT id, model_scope_json FROM api_keys WHERE platform = ? AND enabled = 1 AND status IN ('healthy', 'unknown')"
-  ).all(m.platform) as { id: number; model_scope_json: string | null }[];
+  const keys = usableKeysForPlatform(db, m.platform);
 
   const endpointKeyIds = m.platform === 'custom' && m.key_id != null
-    ? customEndpointKeyIds(db, m.key_id)
+    ? endpointKeyIdsFor(db, m.key_id)
     : null;
 
   return keys
@@ -2095,7 +2185,7 @@ export const CONTEXT_WINDOW_SAFETY_FACTOR = 1.25;
  * The operator's min-context-window floor applies here too: the fallback tier
  * must not reintroduce a model the floor excluded from the main chain. */
 export function fitsContextWindowStrict(contextWindow: number | null | undefined, estimatedTokens: number): boolean {
-  if (!passesContextWindowFloor(contextWindow)) return false;
+  if (!passesContextWindowFloor(contextWindow, contextWindowFloor())) return false;
   return contextWindow == null || estimatedTokens <= contextWindow;
 }
 
@@ -2107,7 +2197,7 @@ export function fitsContextWindowStrict(contextWindow: number | null | undefined
  * below the configured preset is excluded from every chain, while an unknown
  * window (null) always passes. */
 export function fitsContextWindow(_platform: string, contextWindow: number | null | undefined, estimatedTokens: number, exactOutputReserve = 0): boolean {
-  if (!passesContextWindowFloor(contextWindow)) return false;
+  if (!passesContextWindowFloor(contextWindow, contextWindowFloor())) return false;
   if (contextWindow == null) return true;
   // Raw advertised comparison first — the margin can only shrink eligibility.
   if (estimatedTokens > contextWindow) return false;
@@ -2500,7 +2590,11 @@ export function resolveFusionCandidate(
  *   global one. Set by the `auto:<axis>` aliases (ResolvedChain.strategyOverride,
  *   #1628); leave unset everywhere else.
  */
-export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, preferredModelDbId?: number, requireVision = false, requireTools = false, skipModels?: Set<number>, prefetchedChain?: ChainRow[], requireStructured = false, skipPlatforms?: Set<string>, exactOutputReserve = 0, task?: 'code' | 'chat', strategyOverride?: PresetStrategy, explicitModel?: string | null): RouteResult {
+export function routeRequest(...args: Parameters<typeof walkChain>): RouteResult {
+  return withWalkReads(() => walkChain(...args));
+}
+
+function walkChain(estimatedTokens = 1000, skipKeys?: Set<string>, preferredModelDbId?: number, requireVision = false, requireTools = false, skipModels?: Set<number>, prefetchedChain?: ChainRow[], requireStructured = false, skipPlatforms?: Set<string>, exactOutputReserve = 0, task?: 'code' | 'chat', strategyOverride?: PresetStrategy, explicitModel?: string | null): RouteResult {
   const db = getDb();
 
   const rawChain = prefetchedChain ?? getActiveChain(db);
@@ -2560,24 +2654,24 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
       if (e.tpm_limit != null && estimatedTokens > e.tpm_limit) return false;
       return true;
     });
-    if (unmeasured.length > 0) {
-      const probe = unmeasured[Math.floor(Math.random() * unmeasured.length)];
-      const idx = sortedChain.findIndex(e => e.model_db_id === probe.model_db_id);
-      if (idx > 0) {
-        const [probeRow] = sortedChain.splice(idx, 1);
-        sortedChain.unshift(probeRow);
-      }
+    // One probe per tier, tried first inside that tier: exploring must not
+    // jump ahead of a higher tier (#2557). Without tiers this is one probe.
+    for (const rank of new Set(unmeasured.map(tierRank))) {
+      const inTier = unmeasured.filter(e => tierRank(e) === rank);
+      const probe = inTier[Math.floor(Math.random() * inTier.length)];
+      moveToTierFront(sortedChain, sortedChain.indexOf(probe));
     }
   }
 
-  // Sticky session / Explicit pinning: move preferred model to front of chain
+  // Sticky session / Explicit pinning: move preferred model to front of its
+  // tier. When tiers are configured, sticky must not override strict tier
+  // order across tiers (#2557): a sticky model in tier 2 stays behind every
+  // eligible tier-1 model. An explicit client pin that is not in the chain is
+  // still injected at the absolute front, because the client named it.
   if (preferredModelDbId) {
     const idx = sortedChain.findIndex(e => e.model_db_id === preferredModelDbId);
     if (idx >= 0) {
-      if (idx > 0) {
-        const [preferred] = sortedChain.splice(idx, 1);
-        sortedChain.unshift(preferred);
-      }
+      moveToTierFront(sortedChain, idx);
     } else {
       // The requested model is not in the current routing chain (e.g. it's a
       // custom model or not added to the active profile). We must fulfill the
@@ -2602,6 +2696,8 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
       // tombstone still pins: that deletion is dashboard-managed, and the user
       // asking by name is newer intent than their own earlier delete.
       if (pinnedRow) {
+        // Named by the client: ahead of every tier, if the chain has tiers.
+        if (sortedChain.some(e => e.tier_rank != null)) pinnedRow.tier_rank = -1;
         sortedChain.unshift(pinnedRow);
       }
     }
@@ -2617,10 +2713,16 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
   // An explicit pin is exempt: the client named that model, so it still gets
   // walked and still reports "no enabled+healthy key for platform" against its
   // own label rather than vanishing into an aggregate.
-  const keyCounts = usableKeyCountsByPlatform(db);
+  let keyCounts = usableKeyCountsByPlatform(db);
   const isRoutable = (e: ChainRow) =>
     e.model_db_id === preferredModelDbId || (keyCounts.get(e.platform) ?? 0) > 0;
-  const routableChain = sortedChain.filter(isRoutable);
+  let routableChain = sortedChain.filter(isRoutable);
+  if (routableChain.length === 0 && sortedChain.length > 0) {
+    // Nothing can serve: look again without the cache, so that a key added a
+    // moment ago counts. The client does not retry the 400 that follows.
+    keyCounts = usableKeyCountsByPlatform(db, true);
+    routableChain = sortedChain.filter(isRoutable);
+  }
   const keylessSkipped = sortedChain.length - routableChain.length;
   // One aggregate line, not one per model: the platforms stay visible to anyone
   // reading RouteError.diagnostics (and keep routingExhaustionBody classifying a
@@ -2654,6 +2756,10 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
   const toolDeferred: ChainRow[] = [];
   for (const e of routableChain) {
     // Personal interaction only: a sticky choice or preset is not an explicit request.
+    // These contributor routes can retain user data. Never infer consent from
+    // a bare ID shared with other providers, a group, or a previous selection.
+    if (e.platform === 'kilo' && ['reflection/beam-contributor', 'liquid/lfm-3-1.7b:free'].includes(e.model_id)
+      && explicitModel !== 'kilo:' + e.model_id) continue;
     if ((e.platform === 'meganova' || e.platform === 'kado') && explicitModel !== e.model_id) continue;
     if (requireTools && e.model_db_id !== preferredModelDbId && isToolBenched(e.platform, e.model_id, e.endpoint_scope)) {
       toolDeferred.push(e);
@@ -2661,9 +2767,34 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
     }
     (fitsContextWindow(e.platform, e.context_window, estimatedTokens, exactOutputReserve) ? servingChain : marginDeferred).push(e);
   }
-  servingChain.push(...marginDeferred, ...toolDeferred);
+  // A tight context fit only goes to the back of its own tier (#2557; the sort is
+  // stable and a no-op without tiers). A model that keeps rejecting tools goes
+  // behind every tier, as it is known to fail this request.
+  servingChain.push(...marginDeferred);
+  servingChain.sort((a, b) => tierRank(a) - tierRank(b));
+  servingChain.push(...toolDeferred);
+
+  // Track effective Google targets already ruled out this request (#2622):
+  // when Google transparently redirects one Gemini ID to another (e.g.
+  // gemini-3.5-flash -> gemini-3.6-flash), ruling out either ID should also
+  // skip its alias during automatic fallback so we advance to a genuinely
+  // distinct model. Explicit pins (preferredModelDbId) stay untouched.
+  const skippedGoogleTargets = new Set<string>();
+  if (skipModels && skipModels.size > 0) {
+    for (const row of rawChain) {
+      if (!skipModels.has(row.model_db_id)) continue;
+      const target = effectiveGoogleTarget(row.platform, row.model_id);
+      if (target) skippedGoogleTargets.add(target);
+    }
+    for (const row of servingChain) {
+      if (!skipModels.has(row.model_db_id)) continue;
+      const target = effectiveGoogleTarget(row.platform, row.model_id);
+      if (target) skippedGoogleTargets.add(target);
+    }
+  }
 
   const atCap = new Set<ChainRow>();
+  const pausedRoutes: PausedRoute[] = [];
   for (const entry of servingChain) {
     const label = `${entry.platform}/${entry.model_id}`;
     // Models the caller has ruled out for this request — e.g. a 404
@@ -2671,6 +2802,15 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
     // model again on a different key would just burn another attempt on the
     // same dead route (PR #111, credits @barbotkonv).
     if (skipModels?.has(entry.model_db_id)) { diag.push(`${label}: ruled out earlier this request`); continue; }
+
+    // Deduplicate Google redirected alias pairs during automatic fallback (#2622).
+    if (entry.model_db_id !== preferredModelDbId && skippedGoogleTargets.size > 0) {
+      const target = effectiveGoogleTarget(entry.platform, entry.model_id);
+      if (target && skippedGoogleTargets.has(target)) {
+        diag.push(`${label}: shares Google target ${target} with ruled-out route`);
+        continue;
+      }
+    }
 
     // Platforms the caller has ruled out wholesale (#788): a provider-level
     // failure this request — a 5xx, a timeout, a dead socket — is about the
@@ -2730,7 +2870,7 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
     // first usable key's RouteResult, or null when the model has no key that
     // can serve right now — in which case we fall through to the next model in
     // the sorted chain for THIS request (no explicit penalty needed).
-    const route = selectKeyForModel(entry, estimatedTokens, skipKeys, diag, { atCap });
+    const route = selectKeyForModel(entry, estimatedTokens, skipKeys, diag, { atCap, pausedRoutes });
     if (route) return route;
   }
 
@@ -2748,13 +2888,14 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
   // route count: those models were never candidates for this request.
   // An image request only ever walks vision models, so say so: "All models
   // exhausted" reads as if text-only models were rate-limited too (#2061).
-  const summary = summarizeExhaustion(diag, getSoonestCooldownExpiry(), Date.now(), keylessSkipped);
+  const summary = summarizeExhaustion(diag, summarizePausedRoutes(pausedRoutes).soonestResumeAtMs, Date.now(), keylessSkipped);
   throw new RouteError(
     requireVision
       ? summary.replace(/^All models exhausted/, 'All vision-capable models are rate-limited or unavailable for this image request')
       : summary,
     429,
     keylessLine ? [...diag, keylessLine] : diag,
+    pausedRoutes,
   );
 }
 

@@ -25,7 +25,7 @@ import { midStreamErrorMessage, sanitizeProviderErrorMessage } from '../lib/erro
 import { convertDocumentBlock, documentRejectionMessage } from '../lib/anthropic-documents.js';
 import { isClientAbortError, newClientAbortError, newHedgeAbortError, isUpstreamClassificationOutput } from '../lib/error-classify.js';
 import { logRequest } from '../lib/request-log.js';
-import { extractApiToken, getStickyModel, setStickyModel, providerSafeStop, sessionIdentityMessages } from './proxy.js';
+import { extractApiToken, getRequestGroupId, getStickyModel, setStickyModel, providerSafeStop, sessionIdentityMessages } from './proxy.js';
 import { runFallbackLoop, newFallbackState, fallbackRoutingTokens, recordUpstreamSuccess, type ExhaustionBody, setFallbackHeaders, setExhaustionHeaders, type AttemptRecord, type FallbackState, REASONING_HOLD_MAX_MS } from '../lib/fallback-loop.js';
 import { routedViaValue, safeHeaderValue } from '../lib/header-value.js';
 import { isFusionModel, runFusion, fusionConfigSchema, FusionError, FUSION_MODEL_ID, type FusionConfig } from '../services/fusion.js';
@@ -270,12 +270,14 @@ function sendError(res: Response, status: number, errorType: string, message: st
 // them onto Anthropic's vocabulary via the body's coarse `kind` so this
 // surface stays wire-correct: auth/upstream failures → 'api_error', pool
 // unavailability → 'overloaded_error', context exhaustion → Anthropic's 413
-// 'request_too_large', model-gone → 'not_found_error'.
+// 'request_too_large', model-gone → 'not_found_error', a refused account or plan
+// → 'permission_error'.
 function anthropicErrorType(body: ExhaustionBody): string {
   if (body.kind === 'auth' || body.kind === 'upstream') return 'api_error';
   if (body.kind === 'unavailable') return 'overloaded_error';
   if (body.kind === 'context_too_large') return 'request_too_large';
   if (body.kind === 'model_not_found') return 'not_found_error';
+  if (body.kind === 'account_refused') return 'permission_error';
   return body.type;
 }
 
@@ -951,7 +953,7 @@ export async function handleMessages(req: Request, res: Response): Promise<void>
     state,
     attemptLog,
     requireVision: hasImage,
-    logIdentity: { surface: 'anthropic messages', requestedModel },
+    logIdentity: { surface: 'anthropic messages', requestId: getRequestGroupId(req), requestedModel },
     clientGone: () => clientGone,
     abortInFlight: () => { hedgeAbort.abort(newHedgeAbortError()); hedgeAbort = new AbortController(); },
     streaming: stream === true,

@@ -102,36 +102,27 @@ function nowUnix(): number {
 // only consume the fields we can map. Unknown fields (store, reasoning,
 // metadata, previous_response_id, …) are accepted and ignored.
 
-const contentPartSchema = z.object({ type: z.string().optional() }).passthrough();
+const contentPartSchema = z.object({ type: z.string() }).passthrough();
 
 const messageItemSchema = z.object({
   type: z.literal('message').optional(),
-  role: z.string(),
-  content: z.union([
-    z.string(),
-    z.array(z.union([z.string(), contentPartSchema])),
-    z.null(),
-  ]).optional(),
-}).passthrough();
+  role: z.enum(['system', 'developer', 'user', 'assistant']),
+  content: z.union([z.string(), z.array(contentPartSchema)]),
+});
 
 const functionCallItemSchema = z.object({
   type: z.literal('function_call'),
   call_id: z.string(),
   name: z.string(),
-  arguments: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
+  arguments: z.string(),
   id: z.string().optional(),
-}).passthrough();
+});
 
 const functionCallOutputItemSchema = z.object({
   type: z.literal('function_call_output'),
   call_id: z.string(),
-  output: z.union([
-    z.string(),
-    z.array(z.union([z.string(), contentPartSchema])),
-    z.record(z.string(), z.unknown()),
-    z.null(),
-  ]).optional(),
-}).passthrough();
+  output: z.union([z.string(), z.array(contentPartSchema), z.record(z.string(), z.unknown())]),
+});
 
 // Remaining official ResponseInputItemParam kinds. Codex computer-use round-trips
 // `computer_call` (the model's action request) and `computer_call_output` (the
@@ -199,11 +190,6 @@ const otherKnownItemSchema = z.object({
   id: z.string().optional(),
 }).passthrough();
 
-const otherFutureItemSchema = z.object({
-  type: z.string().min(1),
-  id: z.string().optional(),
-}).passthrough();
-
 const inputItemSchema = z.union([
   functionCallItemSchema,
   functionCallOutputItemSchema,
@@ -214,7 +200,6 @@ const inputItemSchema = z.union([
   additionalToolsItemSchema,
   otherKnownItemSchema,
   messageItemSchema,
-  otherFutureItemSchema,
 ]);
 
 // Accept ANY tool type, not just 'function'. Codex (Responses API) sends
@@ -413,10 +398,7 @@ export function toChatMessages(req: ResponsesRequest): ChatMessage[] {
         toolCalls.push({
           id: fc.call_id,
           type: 'function',
-          function: {
-            name: fc.name,
-            arguments: typeof fc.arguments === 'string' ? fc.arguments : JSON.stringify(fc.arguments ?? {}),
-          },
+          function: { name: fc.name, arguments: fc.arguments },
         });
         j++;
       }
@@ -433,17 +415,12 @@ export function toChatMessages(req: ResponsesRequest): ChatMessage[] {
     }
 
     if ('type' in item && item.type === 'function_call_output') {
-      const fco = item as z.infer<typeof functionCallOutputItemSchema>;
-      const output = typeof fco.output === 'string'
-        ? fco.output
-        : Array.isArray(fco.output)
-          ? partsToString(fco.output as any)
-          : JSON.stringify(fco.output ?? '');
-      if (fco.call_id && fco.call_id.trim().length > 0) {
-        messages.push({ role: 'tool', tool_call_id: fco.call_id, content: output });
-      } else if (output.length > 0) {
-        messages.push({ role: 'user', content: output });
-      }
+      const output = typeof item.output === 'string'
+        ? item.output
+        : Array.isArray(item.output)
+          ? partsToString(item.output as any)
+          : JSON.stringify(item.output);
+      messages.push({ role: 'tool', tool_call_id: item.call_id, content: output });
       continue;
     }
 
@@ -456,19 +433,9 @@ export function toChatMessages(req: ResponsesRequest): ChatMessage[] {
 
     // message item
     const m = item as z.infer<typeof messageItemSchema>;
-    // 'developer' is the Responses-era system role; map unknown roles safely to 'user'.
-    const role: 'system' | 'user' | 'assistant' =
-      m.role === 'developer' || m.role === 'system'
-        ? 'system'
-        : m.role === 'assistant'
-          ? 'assistant'
-          : 'user';
-    const normalizedContent = m.content == null
-      ? ''
-      : typeof m.content === 'string'
-        ? m.content
-        : m.content.map((p) => (typeof p === 'string' ? { type: 'input_text', text: p } : { type: p.type ?? 'input_text', ...p }));
-    let content = partsToChatContent(normalizedContent);
+    // 'developer' is the Responses-era system role.
+    const role = m.role === 'developer' ? 'system' : m.role;
+    let content = partsToChatContent(m.content);
 
     if (role === 'system') {
       // Hoist system/developer messages to the start of the conversation:
@@ -501,10 +468,7 @@ export function toChatMessages(req: ResponsesRequest): ChatMessage[] {
         toolCalls.push({
           id: fc.call_id,
           type: 'function',
-          function: {
-            name: fc.name,
-            arguments: typeof fc.arguments === 'string' ? fc.arguments : JSON.stringify(fc.arguments ?? {}),
-          },
+          function: { name: fc.name, arguments: fc.arguments },
         });
         j++;
       }

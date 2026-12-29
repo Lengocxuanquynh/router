@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useMemo, useCallback, type ReactNode } fro
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, CircleAlert, FileText, Globe, X } from 'lucide-react'
 import { apiFetch, type ApiError } from '@/lib/api'
+import { cancellableFetch } from '@/lib/cancellable-fetch'
 import { buildModelOptions } from '@/lib/model-groups'
 import type { Chain } from '@/components/chain-manager'
 import { Markdown } from '@/components/markdown'
@@ -337,6 +338,9 @@ export default function PlaygroundPage() {
   // Memoised create, so two saves racing at the start of a conversation (a
   // fast first answer and a quick second question) cannot mint two rows.
   const createRef = useRef<Promise<number | null> | null>(null)
+  // Raised by every open, send and reset: an open that is still loading when
+  // it changes is out of date.
+  const openSeqRef = useRef(0)
 
   const { data: conversations = [] } = useQuery<ConversationSummary[]>({
     queryKey: ['playground-conversations'],
@@ -522,8 +526,16 @@ export default function PlaygroundPage() {
   }, [messages])
 
   // A stream left running after the page goes away would keep calling
-  // setMessages on an unmounted tree (and hold the socket open).
-  useEffect(() => () => abortRef.current?.abort(), [])
+  // setMessages on an unmounted tree (and hold the socket open). The question
+  // and the part of the answer that arrived are saved first.
+  const leaveRef = useRef(() => {})
+  useEffect(() => {
+    leaveRef.current = () => {
+      if (loading) flushCurrentConversation()
+      abortRef.current?.abort()
+    }
+  })
+  useEffect(() => () => leaveRef.current(), [])
 
   // Adopt a conversation the server just handed back as the one this page is
   // writing to, and remember it for the next reload.
@@ -587,9 +599,10 @@ export default function PlaygroundPage() {
     if (id === null) return
     try {
       const write = (transcript: ChatMessage[]) => updateConversation(id, {
-        // Auto-title once, from the opening question; a rename makes the title
-        // non-empty for good, so it is never recomputed over.
-        title: titleRef.current || autoTitle(msgs),
+        // Only a chat with no title gets one here, from its opening question.
+        // titleRef belongs to the chat on screen, which can be another one by
+        // now, and sending a title back could undo a rename.
+        title: conversationIdRef.current === id && !titleRef.current ? autoTitle(msgs) : undefined,
         messages: toStoredMessages(transcript, id),
         model: selectedModel,
         systemPrompt: systemPrompt.trim() || null,
@@ -630,6 +643,7 @@ export default function PlaygroundPage() {
   // Drop everything tied to the current conversation. Shared by "new
   // conversation", "clear", and a stored id that no longer exists.
   const resetConversationState = () => {
+    openSeqRef.current++
     abortRef.current?.abort()
     abortRef.current = null
     conversationIdRef.current = null
@@ -652,9 +666,19 @@ export default function PlaygroundPage() {
   // Switch to a saved conversation: transcript, model and system prompt all
   // come back, so you land exactly where you left it.
   const openConversation = async (id: number) => {
+    const seq = ++openSeqRef.current
     abortRef.current?.abort()
     abortRef.current = null
-    const conversation = await getConversation(id)
+    let conversation
+    try {
+      conversation = await getConversation(id)
+    } catch (err) {
+      if (seq !== openSeqRef.current) return
+      throw err
+    }
+    // While it loaded, the user sent a message, started a new chat or opened
+    // another one. Taking over now would mix the two chats.
+    if (seq !== openSeqRef.current) return
     createRef.current = null
     setMessages(conversation.messages)
     setAttachments([])
@@ -732,7 +756,6 @@ export default function PlaygroundPage() {
     if (stored === null) return
     // The state it sets lands after the fetch resolves, not during this body —
     // restoring the session IS synchronising React with an external system.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     openConversation(stored).catch(() => writeActiveConversationId(null))
     // Mount only: this restores the session, it does not track later changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -922,6 +945,7 @@ export default function PlaygroundPage() {
       content: composeText(text, attachments),
       ...(pendingImages.length > 0 ? { images: pendingImages } : {}),
     }
+    openSeqRef.current++
     const newMessages = [...messages, userMsg]
     // Your own message always brings the transcript back down, however far up
     // you had scrolled to read.
@@ -958,7 +982,7 @@ export default function PlaygroundPage() {
       if (webSearchOn && text) {
         const searchStart = Date.now()
         try {
-          const res = await fetch(`${base}/v1/search`, {
+          const res = await cancellableFetch(`${base}/v1/search`, {
             method: 'POST',
             headers,
             body: JSON.stringify({ query: text, max_results: 5 }),
@@ -1013,7 +1037,7 @@ export default function PlaygroundPage() {
       body.stream = true
 
       const start = Date.now()
-      const ask = (extra: Record<string, string> = {}) => fetch(`${base}/v1/chat/completions`, {
+      const ask = (extra: Record<string, string> = {}) => cancellableFetch(`${base}/v1/chat/completions`, {
         method: 'POST',
         headers: { ...headers, ...extra },
         body: JSON.stringify(body),
