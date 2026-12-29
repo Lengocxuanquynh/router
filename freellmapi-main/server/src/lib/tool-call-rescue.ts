@@ -33,6 +33,12 @@
  *     <function_calls><invoke name="NAME"><parameter name="k">v</parameter>
  *     </invoke></function_calls> (#2117: models answering Claude Code's
  *     prompt copy this shape as text)
+ *  7. DeepSeek V3.2 DSML XML:
+ *     <｜DSML｜tool_calls><｜DSML｜invoke name="NAME">
+ *     <｜DSML｜parameter name="k" string="true">v</｜DSML｜parameter>
+ *     </｜DSML｜invoke></｜DSML｜tool_calls>
+ *     (supports fullwidth ｜, ASCII |, optional spaces around pipes,
+ *     tool_calls or function_calls wrappers, bare invokes, and string="true|false")
  */
 
 export interface RescuedToolCall {
@@ -59,6 +65,15 @@ const DIALECT_MARKERS = [
   '<function=',
   '<dots_function_call>',
   '<function_calls>',
+  '<｜DSML｜tool_calls>',
+  '<｜DSML｜function_calls>',
+  '<｜DSML｜invoke',
+  '<|DSML|tool_calls>',
+  '<|DSML|function_calls>',
+  '<|DSML|invoke',
+  '< | DSML | tool_calls>',
+  '< | DSML | function_calls>',
+  '< | DSML | invoke',
 ] as const;
 
 /** Does the (trimmed) text start with a known dialect marker? */
@@ -331,6 +346,80 @@ function parseDotsDialect(text: string, toolNames: Set<string>, tag: 'dots_funct
   return { calls: parsedAll && calls.length > 0 ? calls : null, cleanText: clean.trim() };
 }
 
+const DSML_PREFIX_SRC = '(?:\\s*[|｜]\\s*DSML\\s*[|｜]\\s*)';
+const DSML_OPEN_RE = new RegExp(`<${DSML_PREFIX_SRC}(?:tool_calls|function_calls|invoke\\b)`);
+
+function extractTagAttr(attrs: string, attrName: string): string | undefined {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const m = re.exec(attrs);
+  return m ? (m[1] ?? m[2] ?? m[3]) : undefined;
+}
+
+/**
+ * Dialect 7: DeepSeek V3.2 DSML XML (<｜DSML｜tool_calls> / <｜DSML｜invoke> /
+ * <｜DSML｜parameter name="..." string="true|false">).
+ */
+function parseDsmlDialect(text: string, toolNames: Set<string>): { calls: RescuedToolCall[] | null; cleanText: string } {
+  const calls: RescuedToolCall[] = [];
+  let parsedAll = true;
+
+  const parseInvokes = (fragment: string, requirePrefix: boolean): string => {
+    const pfx = requirePrefix ? DSML_PREFIX_SRC : `(?:${DSML_PREFIX_SRC})?`;
+    const invokeRe = new RegExp(`<${pfx}invoke\\s+([^>]*)>([\\s\\S]*?)<\\/${pfx}invoke>`, 'g');
+    const spans: Array<{ from: number; to: number }> = [];
+    let inv: RegExpExecArray | null;
+    while ((inv = invokeRe.exec(fragment)) !== null) {
+      spans.push({ from: inv.index, to: inv.index + inv[0].length });
+      const name = extractTagAttr(inv[1] ?? '', 'name');
+      const args: Record<string, unknown> = {};
+      const paramRe = new RegExp(`<${pfx}parameter\\s+([^>]*)>([\\s\\S]*?)<\\/${pfx}parameter>`, 'g');
+      let p: RegExpExecArray | null;
+      while ((p = paramRe.exec(inv[2] ?? '')) !== null) {
+        const key = extractTagAttr(p[1] ?? '', 'name');
+        if (!key) { parsedAll = false; continue; }
+        const stringAttr = extractTagAttr(p[1] ?? '', 'string');
+        const raw = p[2] ?? '';
+        if (stringAttr?.toLowerCase() === 'true') {
+          args[key] = raw.replace(/^[ \t]*\r?\n/, '').replace(/\r?\n[ \t]*$/, '');
+        } else {
+          args[key] = dotsParamValue(raw);
+        }
+      }
+      if (name && isKnownTool(name, toolNames)) calls.push({ name, arguments: JSON.stringify(args) });
+      else parsedAll = false;
+    }
+    let remainder = fragment;
+    for (const s of [...spans].reverse()) remainder = remainder.slice(0, s.from) + remainder.slice(s.to);
+    return remainder;
+  };
+
+  // First extract wrapped <｜DSML｜tool_calls> or <｜DSML｜function_calls> blocks.
+  const blockRe = new RegExp(`<${DSML_PREFIX_SRC}(tool_calls|function_calls)>([\\s\\S]*?)<\\/${DSML_PREFIX_SRC}\\1>`, 'g');
+  const blockSpans: Array<{ from: number; to: number }> = [];
+  let block: RegExpExecArray | null;
+  while ((block = blockRe.exec(text)) !== null) {
+    blockSpans.push({ from: block.index, to: block.index + block[0].length });
+    const beforeCount = calls.length;
+    const leftover = parseInvokes(block[2] ?? '', false);
+    if (calls.length === beforeCount && parsedAll) parsedAll = false;
+    if (new RegExp(`<(?:${DSML_PREFIX_SRC})?invoke\\b`).test(leftover)) parsedAll = false;
+  }
+
+  let clean = text;
+  for (const s of [...blockSpans].reverse()) clean = clean.slice(0, s.from) + clean.slice(s.to);
+
+  // Also parse any bare <｜DSML｜invoke ...>...</｜DSML｜invoke> outside wrappers.
+  clean = parseInvokes(clean, true);
+
+  // An unclosed opening tag (truncated stream) is detected-but-broken.
+  const unclosed = DSML_OPEN_RE.exec(clean);
+  if (unclosed) {
+    parsedAll = false;
+    clean = clean.slice(0, unclosed.index);
+  }
+  return { calls: parsedAll && calls.length > 0 ? calls : null, cleanText: clean.trim() };
+}
+
 /**
  * Rescue inline tool-call dialects out of an assistant text answer.
  *
@@ -360,6 +449,10 @@ export function rescueInlineToolCalls(text: string, toolNames: Set<string>): Res
   }
   if (text.includes('<function_calls>')) {
     const { calls, cleanText } = parseDotsDialect(text, toolNames, 'function_calls');
+    return { detected: true, calls, cleanText };
+  }
+  if (DSML_OPEN_RE.test(text)) {
+    const { calls, cleanText } = parseDsmlDialect(text, toolNames);
     return { detected: true, calls, cleanText };
   }
 

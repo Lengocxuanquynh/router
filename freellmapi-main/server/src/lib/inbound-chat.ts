@@ -45,6 +45,8 @@ import { invalidToolArgumentsError, invalidToolCallReasons, isToolArgumentValida
 import {
   containsDialectMarker,
   couldBecomeDialectMarker,
+  indexOfDialectMarker,
+  partialDialectMarkerTail,
   rescueInlineToolCalls,
   startsWithDialectMarker,
 } from './tool-call-rescue.js';
@@ -411,6 +413,7 @@ export async function runInboundChat(
       const rescuedCalls: Array<{ id?: string; name: string; args: string; thoughtSignature?: string }> = [];
       let dialectMode: 'undecided' | 'passthrough' | 'dialect' = 'undecided';
       let heldText = '';
+      let passthroughTail = '';
       // Thinking deltas held until something commit-worthy arrives (#1184) —
       // the same buffer the Anthropic surface keeps: a stream that produces
       // ONLY reasoning stays uncommitted through to stream end and fails over
@@ -438,6 +441,31 @@ export async function runInboundChat(
       };
 
       try {
+        const emitPassthrough = (chunkText: string) => {
+          if (!wantsTools) {
+            commit();
+            wire.sendTextDelta(res, route, chunkText);
+            return;
+          }
+          const buf = passthroughTail + chunkText;
+          passthroughTail = '';
+          const at = indexOfDialectMarker(buf);
+          if (at !== -1) {
+            if (at > 0) {
+              commit();
+              wire.sendTextDelta(res, route, buf.slice(0, at));
+            }
+            heldText = buf.slice(at);
+            dialectMode = 'dialect';
+            return;
+          }
+          const keep = partialDialectMarkerTail(buf);
+          if (buf.length > keep) {
+            commit();
+            wire.sendTextDelta(res, route, buf.slice(0, buf.length - keep));
+          }
+          passthroughTail = buf.slice(buf.length - keep);
+        };
         const stream = route.provider.streamChatCompletion(
           route.apiKey,
           input.messages,
@@ -461,19 +489,23 @@ export async function runInboundChat(
           if (deltaText) {
             text += deltaText;
             outputTokens += Math.ceil(deltaText.length / 4);
-            if (!wantsTools || dialectMode === 'passthrough') {
+            if (!wantsTools) {
               commit();
               wire.sendTextDelta(res, route, deltaText);
+            } else if (dialectMode === 'passthrough') {
+              emitPassthrough(deltaText);
             } else {
               heldText += deltaText;
-              const probe = heldText.trimStart();
-              if (startsWithDialectMarker(probe)) {
-                dialectMode = 'dialect';
-              } else if (!couldBecomeDialectMarker(probe) || heldText.length > 256) {
-                dialectMode = 'passthrough';
-                commit();
-                wire.sendTextDelta(res, route, heldText);
-                heldText = '';
+              if (dialectMode === 'undecided') {
+                const probe = heldText.trimStart();
+                if (startsWithDialectMarker(probe)) {
+                  dialectMode = 'dialect';
+                } else if (!couldBecomeDialectMarker(probe) || heldText.length > 256) {
+                  dialectMode = 'passthrough';
+                  const flush = heldText;
+                  heldText = '';
+                  emitPassthrough(flush);
+                }
               }
             }
           }
@@ -497,6 +529,12 @@ export async function runInboundChat(
           }
         }
 
+        if (passthroughTail) {
+          commit();
+          wire.sendTextDelta(res, route, passthroughTail);
+          passthroughTail = '';
+        }
+
         if (heldText) {
           const rescue = (dialectMode === 'dialect' || containsDialectMarker(heldText))
             ? rescueInlineToolCalls(
@@ -504,7 +542,7 @@ export async function runInboundChat(
               new Set((input.tools ?? []).map(tool => tool.function.name)),
             )
             : { detected: false as const, calls: null, cleanText: heldText };
-          if (rescue.detected && !rescue.calls) {
+          if (rescue.detected && !rescue.calls && !committed) {
             throw new Error(`unparseable inline tool-call dialect from ${route.displayName}`);
           }
           if (rescue.detected && rescue.calls) {

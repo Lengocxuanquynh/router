@@ -38,4 +38,9 @@ if [ -f "${CODEX_CFG}" ]; then
   '
   echo "[CODEX] Switched ~/.codex/config.toml back to Codex Real (OpenAI auth)"
 fi
+# Restore OpenAI auth.json if stashed so Codex Real works without re-login
+if [ ! -f "${HOME}/.codex/auth.json" ] && [ -f "${HOME}/.codex/auth.json.openai.bak" ]; then
+  mv "${HOME}/.codex/auth.json.openai.bak" "${HOME}/.codex/auth.json"
+  chmod 600 "${HOME}/.codex/auth.json"
+fi
 /bin/launchctl unsetenv FREELLMAPI_API_KEY 2>/dev/null || true

@@ -197,5 +197,54 @@ describe('streaming tool-call rescue respects whether the request wanted tools',
       // than delivering arguments the tool cannot accept.
       expect(status).toBeGreaterThanOrEqual(400);
     });
+
+    it('rescues prose followed by split DSML tool calls on /v1/chat/completions stream', async () => {
+      streamChatCompletion.mockImplementation(async function* () {
+        yield { choices: [{ delta: { content: 'Tôi sẽ tìm file trước nhé.\n\n<｜DS' } }] };
+        yield { choices: [{ delta: { content: 'ML｜tool_calls>\n<｜DSML｜invoke name="Bash">\n<｜DSML｜parameter name="command" string="true">ls -la</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>' } }] };
+        yield { choices: [{ delta: {}, finish_reason: 'stop' }] };
+      });
+
+      const { status, raw } = await post(app, '/v1/chat/completions', {
+        model: 'auto', stream: true, tools: [BASH_TOOL],
+        messages: [{ role: 'user', content: 'list files' }],
+      }, bearer());
+
+      expect(status).toBe(200);
+      const { content, toolCalls } = readStream(raw);
+      expect(content).toBe('Tôi sẽ tìm file trước nhé.\n\n');
+      expect(content).not.toContain('DSML');
+      expect(toolCalls).toHaveLength(1);
+      expect(toolCalls[0].function.name).toBe('Bash');
+      expect(JSON.parse(toolCalls[0].function.arguments)).toEqual({ command: 'ls -la' });
+    });
+
+    it('rescues prose followed by split DSML tool calls on /v1/responses stream', async () => {
+      streamChatCompletion.mockImplementation(async function* () {
+        yield { choices: [{ delta: { content: 'Tôi sẽ tìm lịch sử hội thoại trước nhé.\n\n<｜DS' } }] };
+        yield { choices: [{ delta: { content: 'ML｜tool_calls>\n<｜DSML｜invoke name="Bash">\n<｜DSML｜parameter name="command" string="true">rg Atlantis</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>' } }] };
+        yield { choices: [{ delta: {}, finish_reason: 'stop' }] };
+      });
+
+      const { status, raw } = await post(app, '/v1/responses', {
+        model: 'auto', stream: true,
+        tools: [{ type: 'function', name: 'Bash', parameters: PARAMS }],
+        input: 'find history',
+      }, bearer());
+
+      expect(status).toBe(200);
+      const evts = raw.split('\n').filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6)));
+      const completed = evts.find((e: any) => e.type === 'response.completed');
+      expect(completed).toBeDefined();
+      expect(completed.response.output_text).toBe('Tôi sẽ tìm lịch sử hội thoại trước nhé.\n\n');
+      expect(completed.response.output_text).not.toContain('DSML');
+      const calls = completed.response.output.filter((o: any) => o.type === 'function_call');
+      expect(calls).toHaveLength(1);
+      expect(calls[0].name).toBe('Bash');
+      expect(JSON.parse(calls[0].arguments)).toEqual({ command: 'rg Atlantis' });
+      // Dense unique output_index values: message=0, function_call=1.
+      const added = evts.filter((e: any) => e.type === 'response.output_item.added');
+      expect(added.map((e: any) => [e.output_index, e.item.type])).toEqual([[0, 'message'], [1, 'function_call']]);
+    });
   });
 });

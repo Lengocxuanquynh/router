@@ -23,7 +23,7 @@ import { resolveTaskType } from '../lib/task-type.js';
 import { normalizeMessageImages } from '../lib/image-normalize.js';
 import { repairToolArguments, toolSchemaMap } from '../lib/tool-args.js';
 import { invalidToolArgumentsError, invalidToolCallReasons, isToolArgumentValidationEnabled } from '../lib/tool-validate.js';
-import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarker, containsDialectMarker } from '../lib/tool-call-rescue.js';
+import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarker, containsDialectMarker, indexOfDialectMarker, partialDialectMarkerTail } from '../lib/tool-call-rescue.js';
 import {
   extractApiToken,
   getRequestGroupId,
@@ -1388,6 +1388,7 @@ export async function handleResponses(req: Request, res: Response): Promise<void
         // streamed normally). Mirrors the /chat/completions stream loop.
         let dialectMode: 'undecided' | 'passthrough' | 'dialect' = 'undecided';
         let heldText = '';
+        let passthroughTail = '';
         let upstreamFinish: string | null = null;
         let upstreamUsage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; completion_tokens_details?: { reasoning_tokens?: number } } | undefined;
 
@@ -1451,6 +1452,47 @@ export async function handleResponses(req: Request, res: Response): Promise<void
           }
         };
 
+        const emitText = (text: string) => {
+          if (!text) return;
+          if (msgItemId === null) {
+            openTextItem(text);
+          } else {
+            sse('response.output_text.delta', {
+              item_id: msgItemId, output_index: textOutputIndex, content_index: 0, delta: text,
+            });
+            msgText += text;
+          }
+        };
+
+        // Passthrough text on a tool request: stream it, but stop at a dialect
+        // marker and hold from there so inline tool calls after prose still
+        // get rescued into function_call items (#2117).
+        const emitPassthrough = (text: string) => {
+          if (!wantsTools) { emitText(text); return; }
+          const buf = passthroughTail + text;
+          passthroughTail = '';
+          const at = indexOfDialectMarker(buf);
+          if (at !== -1) {
+            if (at > 0) emitText(buf.slice(0, at));
+            heldText = buf.slice(at);
+            dialectMode = 'dialect';
+            return;
+          }
+          const keep = partialDialectMarkerTail(buf);
+          if (buf.length > keep) emitText(buf.slice(0, buf.length - keep));
+          passthroughTail = buf.slice(buf.length - keep);
+        };
+
+        const closeOpenTextItem = () => {
+          if (msgItemId !== null && msgText.length > 0) {
+            // close the text item (at its own output index) before starting a function_call item
+            sse('response.output_text.done', { item_id: msgItemId, output_index: textOutputIndex, content_index: 0, text: msgText });
+            sse('response.content_part.done', { item_id: msgItemId, output_index: textOutputIndex, content_index: 0, part: { type: 'output_text', text: msgText, annotations: [] } });
+            sse('response.output_item.done', { output_index: textOutputIndex, item: { id: msgItemId, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: msgText, annotations: [] }] } });
+            msgItemId = null;
+          }
+        };
+
         try {
           const gen = route.provider.streamChatCompletion(
             route.apiKey,
@@ -1496,21 +1538,18 @@ export async function handleResponses(req: Request, res: Response): Promise<void
               totalOutputTokens += Math.ceil((text.length + reasoning.length) / 4);
               if (reasoning.length > 0) totalReasoningTokens += Math.ceil(reasoning.length / 4);
               if (dialectMode === 'passthrough') {
-                if (msgItemId === null) openTextItem('');
-                sse('response.output_text.delta', {
-                  item_id: msgItemId, output_index: textOutputIndex, content_index: 0, delta: text,
-                });
-                msgText += text;
+                emitPassthrough(text);
               } else {
                 heldText += text;
                 if (dialectMode === 'undecided') {
                   const probe = heldText.trimStart();
-                  if (startsWithDialectMarker(probe)) {
+                  if (wantsTools && startsWithDialectMarker(probe)) {
                     dialectMode = 'dialect';
-                  } else if (!couldBecomeDialectMarker(probe) || heldText.length > 256) {
+                  } else if (!wantsTools || !couldBecomeDialectMarker(probe) || heldText.length > 256) {
                     dialectMode = 'passthrough';
-                    openTextItem(heldText);
+                    const flush = heldText;
                     heldText = '';
+                    emitPassthrough(flush);
                   }
                 }
               }
@@ -1526,14 +1565,12 @@ export async function handleResponses(req: Request, res: Response): Promise<void
               let acc = toolAcc.get(call);
               if (!acc) {
                 // First time we see this tool call: open a new output item.
-                commit();
-                if (msgItemId !== null && msgText.length > 0) {
-                  // close the text item (at its own output index) before starting a function_call item
-                  sse('response.output_text.done', { item_id: msgItemId, output_index: textOutputIndex, content_index: 0, text: msgText });
-                  sse('response.content_part.done', { item_id: msgItemId, output_index: textOutputIndex, content_index: 0, part: { type: 'output_text', text: msgText, annotations: [] } });
-                  sse('response.output_item.done', { output_index: textOutputIndex, item: { id: msgItemId, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: msgText, annotations: [] }] } });
-                  msgItemId = null;
+                if (passthroughTail.length > 0) {
+                  emitText(passthroughTail);
+                  passthroughTail = '';
                 }
+                commit();
+                closeOpenTextItem();
                 acc = { outputIndex: outputIndex++, itemId: newId('fc'), callId: tc.id || newId('call'), name: call.name, args: '' };
                 toolAcc.set(call, acc);
                 sse('response.output_item.added', {
@@ -1548,6 +1585,11 @@ export async function handleResponses(req: Request, res: Response): Promise<void
                 sse('response.function_call_arguments.delta', { item_id: acc.itemId, output_index: acc.outputIndex, delta: argFrag });
               }
             }
+          }
+
+          if (passthroughTail.length > 0) {
+            emitText(passthroughTail);
+            passthroughTail = '';
           }
 
           // Resolve the dialect hold window now that the full text is known.
@@ -1567,33 +1609,41 @@ export async function handleResponses(req: Request, res: Response): Promise<void
             const rescue = (wantsTools && (dialectMode === 'dialect' || containsDialectMarker(heldText)))
               ? rescueInlineToolCalls(heldText, new Set((tools ?? []).map(t => t.function.name)))
               : { detected: false as const, calls: null, cleanText: heldText };
-            if (rescue.detected && !rescue.calls) {
-              // Unparseable dialect turn: throw so the shared loop cooldowns this
-              // model+key and fails over (streamStarted is still false).
+            if (rescue.detected && !rescue.calls && !streamStarted) {
+              // Unparseable dialect turn before any wire commit: throw so the
+              // shared loop cooldowns this model+key and fails over.
               throw new Error(`unparseable inline tool-call dialect from ${route.displayName}: ${heldText.slice(0, 120)}`);
             }
             if (rescue.detected && rescue.calls) {
               // Rescued calls become function_call items, exactly as if the
               // provider had streamed them structurally.
               console.log(`[Responses] Rescued ${rescue.calls.length} inline tool call(s) from ${route.displayName}`);
-              if (rescue.cleanText.length > 0 && msgItemId === null) openTextItem(rescue.cleanText);
+              if (rescue.cleanText.length > 0) emitText(rescue.cleanText);
+              closeOpenTextItem();
               let rescuedIdx = 0;
               for (const c of rescue.calls) {
                 const idx = 1000 + rescuedIdx++; // synthetic accumulator keys, past any provider index
                 commit();
+                const repairedArgs = repairToolArguments(c.arguments, toolSchemas.get(c.name));
                 const acc = {
                   outputIndex: outputIndex++,
-                  itemId: newId('fc'), callId: newId('call'), name: c.name, args: c.arguments,
+                  itemId: newId('fc'), callId: newId('call'), name: c.name, args: repairedArgs,
                 };
                 toolAcc.set(idx, acc);
                 sse('response.output_item.added', {
                   output_index: acc.outputIndex,
                   item: { id: acc.itemId, type: 'function_call', status: 'in_progress', call_id: acc.callId, name: acc.name, arguments: '' },
                 });
+                if (repairedArgs) {
+                  sse('response.function_call_arguments.delta', {
+                    item_id: acc.itemId, output_index: acc.outputIndex, delta: repairedArgs,
+                  });
+                }
               }
-            } else if (msgItemId === null) {
-              // Plain short answer that never left the hold window (e.g. "Hi").
-              openTextItem(heldText);
+            } else {
+              // Plain short answer that never left the hold window (e.g. "Hi"),
+              // or unparseable dialect after prose was already streamed.
+              emitText(heldText);
             }
             heldText = '';
           }

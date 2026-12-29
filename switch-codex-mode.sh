@@ -34,8 +34,14 @@ if [ -f "${CODEX_CFG}" ]; then
     let t = fs.readFileSync(process.argv[1], "utf8");
     t = t.replace(/# freellmapi:start[\s\S]*?# freellmapi:end\n*/g, "");
     t = t.replace(/# codex-mode:start[\s\S]*?# codex-mode:end\n*/g, "");
-    t = t.replace(/^model_provider\s*=\s*"(freellmapi|fosta|flyrouter)"\s*\n?/gm, "");
-    process.stdout.write(t.trim());
+    // Split into root keys (before first [table]) and table sections
+    const firstTableIdx = t.search(/^\s*\[/m);
+    let rootPart = firstTableIdx === -1 ? t : t.slice(0, firstTableIdx);
+    const tablesPart = firstTableIdx === -1 ? "" : t.slice(firstTableIdx);
+    // Strip managed root keys so they never get swallowed into [model_providers.*]
+    rootPart = rootPart.replace(/^(model|model_provider|model_reasoning_effort|approval_policy|sandbox_mode|model_context_window|model_auto_compact_token_limit|tool_output_token_limit)\s*=.*\n?/gm, "");
+    const combined = [rootPart.trim(), tablesPart.trim()].filter(Boolean).join("\n\n");
+    process.stdout.write(combined);
   ' "${CODEX_CFG}")"
 fi
 
@@ -50,8 +56,26 @@ write_with_header() {
   chmod 600 "${CODEX_CFG}"
 }
 
+AUTH_FILE="${HOME}/.codex/auth.json"
+AUTH_BAK="${HOME}/.codex/auth.json.openai.bak"
+
+stash_openai_auth() {
+  if [ -f "${AUTH_FILE}" ]; then
+    mv "${AUTH_FILE}" "${AUTH_BAK}"
+    chmod 600 "${AUTH_BAK}"
+  fi
+}
+
+restore_openai_auth() {
+  if [ ! -f "${AUTH_FILE}" ] && [ -f "${AUTH_BAK}" ]; then
+    mv "${AUTH_BAK}" "${AUTH_FILE}"
+    chmod 600 "${AUTH_FILE}"
+  fi
+}
+
 case "${MODE}" in
   fosta)
+    stash_openai_auth
     write_with_header '# codex-mode:start
 # active_mode=fosta
 model = "gpt-6.2-sol"
@@ -72,6 +96,7 @@ requires_openai_auth = false
     echo "[CODEX] Switched to Fosta Native (gpt-6.2-sol / 6.3-astra / 6-luna)"
     ;;
   flyrouter)
+    stash_openai_auth
     write_with_header '# codex-mode:start
 # active_mode=flyrouter
 model = "deepseek-v4.1-flash-1214-free"
@@ -92,6 +117,7 @@ requires_openai_auth = false
     echo "[CODEX] Switched to FlyRouter Free (deepseek-v4.1-flash-1214-free, 1M ctx)"
     ;;
   freellmapi)
+    stash_openai_auth
     write_with_header '# codex-mode:start
 # active_mode=freellmapi
 model = "auto"
@@ -112,6 +138,7 @@ requires_openai_auth = false
     echo "[CODEX] Switched to FreeLLMAPI Router (auto)"
     ;;
   openai)
+    restore_openai_auth
     if [ -n "${EXISTING}" ]; then
       printf "%s\n" "${EXISTING}" > "${CODEX_CFG}"
     else

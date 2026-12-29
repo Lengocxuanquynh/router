@@ -30,7 +30,7 @@ import { repairToolArguments, toolSchemaMap } from '../lib/tool-args.js';
 import { invalidToolArgumentsError, invalidToolCallReasons, isToolArgumentValidationEnabled } from '../lib/tool-validate.js';
 import { isGracefulMidstreamCloseEnabled } from '../lib/graceful-midstream.js';
 import { midStreamErrorMessage, sanitizeProviderErrorMessage } from '../lib/error-redaction.js';
-import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarker, containsDialectMarker } from '../lib/tool-call-rescue.js';
+import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarker, containsDialectMarker, indexOfDialectMarker, partialDialectMarkerTail } from '../lib/tool-call-rescue.js';
 import { ToolCallAccumulator } from '../lib/tool-call-accumulator.js';
 import { getContextHandoffMode, recordIncomingMessages, maybeInjectContextHandoff, recordSuccessfulModel, hasPriorModel, HANDOFF_MAX_TOKENS } from '../services/context-handoff.js';
 import { isFusionModel, runFusion, fusionConfigSchema, FusionError, FUSION_MODEL_ID } from '../services/fusion.js';
@@ -2858,6 +2858,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
         // stream normally).
         let mode: 'undecided' | 'passthrough' | 'dialect' | 'json' = 'undecided';
         let heldText = '';
+        let passthroughTail = '';
         const preamble: unknown[] = []; // role-only chunks held until flush
         const toolCallAcc = new ToolCallAccumulator();
         let upstreamFinish: string | null = null;
@@ -2933,6 +2934,45 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           const frame = `data: ${JSON.stringify(c)}\n\n`;
           collectFrame(frame);
           res.write(frame);
+        };
+
+        // Passthrough text on a tool request: stream it, but stop at a dialect
+        // marker and hold from there so inline tool calls after prose still
+        // get rescued into structured tool_calls (#2117).
+        const emitPassthroughText = (chunkText: string, chunkFrame?: { anyChunk: Record<string, any>; choice: Record<string, any> }) => {
+          const writePart = (emitPart: string) => {
+            flushHeaders();
+            if (chunkFrame) {
+              const { anyChunk, choice } = chunkFrame;
+              writeChunk({ ...anyChunk, usage: undefined, choices: [{ ...choice, delta: { ...choice.delta, content: emitPart, tool_calls: undefined }, finish_reason: null }] });
+            } else {
+              writeChunk(mkChunk({ content: emitPart }, null));
+            }
+          };
+          if (!wantsTools) {
+            writePart(chunkText);
+            return;
+          }
+          const buf = passthroughTail + chunkText;
+          passthroughTail = '';
+          const at = indexOfDialectMarker(buf);
+          if (at !== -1) {
+            if (at > 0) writePart(buf.slice(0, at));
+            heldText = buf.slice(at);
+            mode = 'dialect';
+            return;
+          }
+          const keep = partialDialectMarkerTail(buf);
+          if (buf.length > keep) {
+            writePart(buf.slice(0, buf.length - keep));
+          } else if (chunkFrame) {
+            const { anyChunk, choice } = chunkFrame;
+            if (Object.keys(choice.delta).some(k => k !== 'content' && k !== 'tool_calls' && choice.delta[k] != null)) {
+              flushHeaders();
+              writeChunk({ ...anyChunk, usage: undefined, choices: [{ ...choice, delta: { ...choice.delta, content: undefined, tool_calls: undefined }, finish_reason: null }] });
+            }
+          }
+          passthroughTail = buf.slice(buf.length - keep);
         };
 
         // Opt-in compatibility mode (#2370): close a text-only interrupted stream as
@@ -3076,7 +3116,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
             if (mode === 'passthrough') {
               // Same rule as the preamble path: usage rides the held frame,
               // not this one, so the client sees it exactly once and last.
-              writeChunk({ ...anyChunk, usage: undefined, choices: [{ ...choice, delta: { ...choice.delta, tool_calls: undefined }, finish_reason: null }] });
+              emitPassthroughText(text, { anyChunk, choice });
               continue;
             }
 
@@ -3096,14 +3136,20 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
               mode = 'json';
             } else if (!wantsTools || !couldBecomeDialectMarker(probe) || probe.length > 256) {
               mode = 'passthrough';
-              flushHeaders();
-              writeChunk(mkChunk({ content: heldText }, null));
+              const flush = heldText;
               heldText = '';
+              emitPassthroughText(flush);
             }
             // else: still a strict prefix of a marker — keep holding.
           }
 
           // — Stream ended cleanly (provider saw [DONE] or a finish_reason) —
+
+          if (passthroughTail.length > 0) {
+            flushHeaders();
+            writeChunk(mkChunk({ content: passthroughTail }, null));
+            passthroughTail = '';
+          }
 
           // Assemble buffered tool calls: synthesize missing ids, repair
           // double-encoded arguments against the request's schemas, drop
@@ -3125,13 +3171,16 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           if (wantsTools && (mode === 'dialect' || (mode === 'undecided' && heldText.length > 0 && containsDialectMarker(heldText)))) {
             const rescue = rescueInlineToolCalls(heldText, new Set((tools ?? []).map(t => t.function.name)));
             if (rescue.detected) {
-              if (!rescue.calls) throw new Error(`unparseable inline tool-call dialect from ${route.displayName}: ${heldText.slice(0, 120)}`);
-              let rescuedIds = 0;
-              for (const c of rescue.calls) {
-                completedCalls.push({ id: `call_rescued_${++rescuedIds}`, type: 'function', function: { name: c.name, arguments: repairToolArguments(c.arguments, schemas.get(c.name)) } });
+              if (!rescue.calls) {
+                if (!headerSent) throw new Error(`unparseable inline tool-call dialect from ${route.displayName}: ${heldText.slice(0, 120)}`);
+              } else {
+                let rescuedIds = 0;
+                for (const c of rescue.calls) {
+                  completedCalls.push({ id: `call_rescued_${++rescuedIds}`, type: 'function', function: { name: c.name, arguments: repairToolArguments(c.arguments, schemas.get(c.name)) } });
+                }
+                heldText = rescue.cleanText;
+                console.log(`[Proxy] Rescued ${rescuedIds} inline tool call(s) from ${route.displayName} into structured tool_calls`);
               }
-              heldText = rescue.cleanText;
-              console.log(`[Proxy] Rescued ${rescuedIds} inline tool call(s) from ${route.displayName} into structured tool_calls`);
             }
           }
 
@@ -3148,7 +3197,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
           // for the client than forwarding a tool call the schema dislikes.
           // Off-by-default or not, this check must never turn a served answer
           // into a broken one.
-          if (isToolArgumentValidationEnabled() && mode !== 'passthrough' && completedCalls.length > 0) {
+          if (isToolArgumentValidationEnabled() && !headerSent && completedCalls.length > 0) {
             const invalid = invalidToolCallReasons(completedCalls, schemas);
             if (invalid.length > 0) throw invalidToolArgumentsError(route.displayName, invalid);
           }

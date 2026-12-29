@@ -204,6 +204,53 @@ describe('inline tool-call dialect rescue', () => {
     });
   });
 
+  describe('DeepSeek V3.2 DSML dialect', () => {
+    it('rescues prose + multiple <｜DSML｜tool_calls> invokes with string="true"', () => {
+      const tools = new Set(['exec_command']);
+      const text = `Tôi sẽ tìm lịch sử hội thoại trước nhé.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name="exec_command">\n<｜DSML｜parameter name="cmd" string="true">rg --files | head -50</｜DSML｜parameter>\n<｜DSML｜parameter name="description" string="true">Tìm file</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name="exec_command">\n<｜DSML｜parameter name="cmd" string="true">rg -l "Atlantis" .</｜DSML｜parameter>\n<｜DSML｜parameter name="description" string="true">Tìm nội dung</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>`;
+      const r = rescueInlineToolCalls(text, tools);
+      expect(r.detected).toBe(true);
+      expect(r.cleanText).toBe('Tôi sẽ tìm lịch sử hội thoại trước nhé.');
+      expect(r.calls).toHaveLength(2);
+      expect(r.calls!.map(c => ({ name: c.name, args: JSON.parse(c.arguments) }))).toEqual([
+        { name: 'exec_command', args: { cmd: 'rg --files | head -50', description: 'Tìm file' } },
+        { name: 'exec_command', args: { cmd: 'rg -l "Atlantis" .', description: 'Tìm nội dung' } },
+      ]);
+    });
+
+    it('preserves string="true" values without JSON coercion and coerces string="false"', () => {
+      const tools = new Set(['Read', 'Edit']);
+      const text = `<｜DSML｜tool_calls>
+<｜DSML｜invoke name="Read"><｜DSML｜parameter name="file_path" string="true">/a.ts</｜DSML｜parameter><｜DSML｜parameter name="offset" string="false">10</｜DSML｜parameter><｜DSML｜parameter name="tag" string="true">123</｜DSML｜parameter></｜DSML｜invoke>
+<｜DSML｜invoke name="Edit"><｜DSML｜parameter name="replace_all" string="false">true</｜DSML｜parameter><｜DSML｜parameter name="new_string" string="true">true</｜DSML｜parameter></｜DSML｜invoke>
+</｜DSML｜tool_calls>`;
+      const r = rescueInlineToolCalls(text, tools);
+      expect(r.calls?.map(c => JSON.parse(c.arguments))).toEqual([
+        { file_path: '/a.ts', offset: 10, tag: '123' },
+        { replace_all: true, new_string: 'true' },
+      ]);
+    });
+
+    it('supports ASCII <|DSML|...>, function_calls wrapper, and bare invoke blocks', () => {
+      const tools = new Set(['Bash', 'Read']);
+      const ascii = '<|DSML|function_calls><|DSML|invoke name="Bash"><|DSML|parameter name="command" string="true">ls</|DSML|parameter></|DSML|invoke></|DSML|function_calls>';
+      expect(rescueInlineToolCalls(ascii, tools).calls).toEqual([{ name: 'Bash', arguments: '{"command":"ls"}' }]);
+
+      const bare = 'Checking.\n<｜DSML｜invoke name="Read"><｜DSML｜parameter name="file_path" string="true">/x</｜DSML｜parameter></｜DSML｜invoke>';
+      const r = rescueInlineToolCalls(bare, tools);
+      expect(r.cleanText).toBe('Checking.');
+      expect(r.calls).toEqual([{ name: 'Read', arguments: '{"file_path":"/x"}' }]);
+    });
+
+    it('treats unknown tools and truncated DSML blocks as unparseable', () => {
+      expect(rescueInlineToolCalls('<｜DSML｜tool_calls><｜DSML｜invoke name="Nope"><｜DSML｜parameter name="x">1</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>', TOOLS).calls).toBeNull();
+      const cut = rescueInlineToolCalls('Wait\n<｜DSML｜tool_calls><｜DSML｜invoke name="Bash"><｜DSML｜parameter name="command">ls', TOOLS);
+      expect(cut.detected).toBe(true);
+      expect(cut.calls).toBeNull();
+      expect(cut.cleanText).toBe('Wait');
+    });
+  });
+
   describe('stream hold-window helpers', () => {
     it('JSON tool-call shape: holds a leading { or ```json fence, releases other fences (#2117)', () => {
       expect(startsWithJsonToolCallShape('{"name"')).toBe(true);
@@ -223,8 +270,10 @@ describe('inline tool-call dialect rescue', () => {
     it('indexOfDialectMarker and partialDialectMarkerTail find a marker after prose (#2117)', () => {
       expect(indexOfDialectMarker('Sure.\n<tool_call>{}')).toBe(6);
       expect(indexOfDialectMarker('a <function_calls> then <tool_call>')).toBe(2);
+      expect(indexOfDialectMarker('Tôi sẽ tìm.\n\n<｜DSML｜tool_calls>')).toBe(13);
       expect(indexOfDialectMarker('no markers <b>here</b>')).toBe(-1);
       expect(partialDialectMarkerTail('Sure, doing it <tool_')).toBe(6);
+      expect(partialDialectMarkerTail('Tôi sẽ tìm <｜DS')).toBe(4);
       expect(partialDialectMarkerTail('ends with <')).toBe(1);
       expect(partialDialectMarkerTail('a <b> tag')).toBe(0);
       expect(partialDialectMarkerTail('closed <div>')).toBe(0);
@@ -237,6 +286,8 @@ describe('inline tool-call dialect rescue', () => {
       expect(startsWithDialectMarker('<function=Bash{')).toBe(true);
       expect(startsWithDialectMarker('<dots_function_call>')).toBe(true);
       expect(startsWithDialectMarker('  <dots_function_call>\n')).toBe(true);
+      expect(startsWithDialectMarker('<｜DSML｜tool_calls>')).toBe(true);
+      expect(startsWithDialectMarker('<|DSML|invoke name="Bash">')).toBe(true);
       expect(startsWithDialectMarker('Hello!')).toBe(false);
       expect(startsWithDialectMarker('<html>')).toBe(false);
     });
