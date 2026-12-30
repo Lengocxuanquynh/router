@@ -5,7 +5,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import type { ChatMessage, ChatToolCall, TokenUsage } from '@freellmapi/shared/types.js';
-import { type RouteResult, type ResolvedChain, type ChainRow, routeRequest, resolveRoutingChain, resolveModelGroupCandidates, resolveStickyPreference, hasEnabledToolsModel, routingReserveTokens, failureAttributionFor } from '../services/router.js';
+import { type RouteResult, type ResolvedChain, type ChainRow, routeRequest, resolveRoutingChain, resolveModelGroupCandidates, resolveStickyPreference, hasEnabledToolsModel, hasUsableKeyForCandidates, routingReserveTokens, failureAttributionFor } from '../services/router.js';
 import { secondsUntilNextMonth, nextMonthResetAt } from '../services/key-budget.js';
 import { runEmbeddings, EmbeddingsError, clientEmbeddingInputType } from '../services/embeddings.js';
 import { runRerank, RerankError, rerankRetryAfterSec } from '../services/rerank.js';
@@ -2753,7 +2753,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     const members = resolved?.memberDbIds ?? null;
     if (members && members.length > 0) {
       groupChain = resolveModelGroupCandidates(members, resolved!.demotedDbIds);
-      if (groupChain.length === 0) {
+      if (groupChain.length === 0 || !hasUsableKeyForCandidates(groupChain)) {
         // No enabled key serves any member of this model group (e.g. Cline sending default 'gpt-4o').
         // Fall back to 'auto' so the active healthy pool handles the request instead of failing 503.
         groupChain = undefined;

@@ -9,7 +9,7 @@ import type {
   ChatToolChoice,
   Platform,
 } from '@freellmapi/shared/types.js';
-import { routeRequest, hasEnabledToolsModel, resolveStickyPreference, routingReserveTokens, resolveModelGroupCandidates, resolveRoutingChain, failureAttributionFor, type RouteResult, type ResolvedChain, type ChainRow } from '../services/router.js';
+import { routeRequest, hasEnabledToolsModel, hasUsableKeyForCandidates, resolveStickyPreference, routingReserveTokens, resolveModelGroupCandidates, resolveRoutingChain, failureAttributionFor, type RouteResult, type ResolvedChain, type ChainRow } from '../services/router.js';
 import { getDb } from '../db/index.js';
 import { retiredUpstreamSwitchedOffSql } from '../services/model-state.js';
 import { getActiveProfileId } from '../services/profile-models.js';
@@ -120,9 +120,32 @@ const functionCallItemSchema = z.object({
 
 const functionCallOutputItemSchema = z.object({
   type: z.literal('function_call_output'),
-  call_id: z.string(),
+  call_id: z.string().optional(),
+  id: z.string().optional(),
+  name: z.string().optional(),
+  namespace: z.string().optional(),
   output: z.union([z.string(), z.array(contentPartSchema), z.record(z.string(), z.unknown())]),
-});
+}).passthrough();
+
+// Codex 0.180+ emits `custom_tool_call` / `custom_tool_call_output` for
+// grammar-constrained tools such as `exec`. Accept and bridge them into
+// OpenAI assistant tool_calls / tool messages so multi-turn replays work.
+const customToolCallItemSchema = z.object({
+  type: z.literal('custom_tool_call'),
+  call_id: z.string(),
+  name: z.string(),
+  input: z.string(),
+  id: z.string().optional(),
+  status: z.string().optional(),
+}).passthrough();
+
+const customToolCallOutputItemSchema = z.object({
+  type: z.literal('custom_tool_call_output'),
+  call_id: z.string().optional(),
+  id: z.string().optional(),
+  name: z.string().optional(),
+  output: z.union([z.string(), z.array(contentPartSchema), z.record(z.string(), z.unknown())]),
+}).passthrough();
 
 // Remaining official ResponseInputItemParam kinds. Codex computer-use round-trips
 // `computer_call` (the model's action request) and `computer_call_output` (the
@@ -193,6 +216,8 @@ const otherKnownItemSchema = z.object({
 const inputItemSchema = z.union([
   functionCallItemSchema,
   functionCallOutputItemSchema,
+  customToolCallItemSchema,
+  customToolCallOutputItemSchema,
   computerCallItemSchema,
   computerCallOutputItemSchema,
   reasoningItemSchema,
@@ -414,13 +439,42 @@ export function toChatMessages(req: ResponsesRequest): ChatMessage[] {
       continue;
     }
 
-    if ('type' in item && item.type === 'function_call_output') {
+    if ('type' in item && item.type === 'custom_tool_call') {
+      const toolCalls: ChatToolCall[] = [];
+      let j = i;
+      while (j < items.length && (items[j] as { type?: string }).type === 'custom_tool_call') {
+        const ctc = items[j] as z.infer<typeof customToolCallItemSchema>;
+        toolCalls.push({
+          id: ctc.call_id,
+          type: 'function',
+          function: { name: ctc.name, arguments: JSON.stringify({ input: ctc.input }) },
+        });
+        j++;
+      }
+      const last = messages[messages.length - 1];
+      if (last?.role === 'assistant' && !last.tool_calls) {
+        last.tool_calls = toolCalls;
+      } else {
+        messages.push({ role: 'assistant', content: null, tool_calls: toolCalls });
+      }
+      i = j - 1;
+      continue;
+    }
+
+    if ('type' in item && (item.type === 'function_call_output' || item.type === 'custom_tool_call_output')) {
       const output = typeof item.output === 'string'
         ? item.output
         : Array.isArray(item.output)
           ? partsToString(item.output as any)
           : JSON.stringify(item.output);
-      messages.push({ role: 'tool', tool_call_id: item.call_id, content: output });
+      if (typeof item.call_id === 'string' && item.call_id.length > 0) {
+        messages.push({ role: 'tool', tool_call_id: item.call_id, content: output });
+      } else if (output.trim().length > 0) {
+        // Codex CLI 0.173+ injects synthetic outputs (e.g. `agent.ide_context`)
+        // without `call_id` or a paired `function_call`; emit them as user context
+        // instead of an orphan `role: 'tool'` message that upstreams reject.
+        messages.push({ role: 'user', content: output });
+      }
       continue;
     }
 
@@ -493,23 +547,163 @@ export function toChatMessages(req: ResponsesRequest): ChatMessage[] {
   return [...systemMessages, ...messages];
 }
 
+export interface CollectedResponsesTools {
+  tools?: ChatToolDefinition[];
+  customToolNames: Set<string>;
+}
+
+/**
+ * Unwrap the bridged `{ input: string }` arguments produced for a Codex
+ * `type: 'custom'` tool back into the raw input string expected by
+ * `custom_tool_call`. Falls back to `{ code }` or the raw string if a model
+ * ignored the wrapper schema.
+ */
+export function unwrapCustomToolInput(rawArgs: string, toolName?: string): string {
+  if (!rawArgs) return '';
+  let val = rawArgs;
+  try {
+    const parsed = JSON.parse(rawArgs);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (typeof (parsed as any).input === 'string') val = (parsed as any).input;
+      else if (typeof (parsed as any).code === 'string') val = (parsed as any).code;
+      else if (toolName === 'exec' && typeof (parsed as any).cmd === 'string') {
+        return `const __r = await tools.exec_command({ cmd: ${JSON.stringify((parsed as any).cmd)} }); text(__r?.output ?? __r);`;
+      } else if (toolName === 'exec' && typeof (parsed as any).command === 'string') {
+        return `const __r = await tools.exec_command({ cmd: ${JSON.stringify((parsed as any).command)} }); text(__r?.output ?? __r);`;
+      }
+    } else if (typeof parsed === 'string') {
+      val = parsed;
+    }
+  } catch {
+    val = rawArgs;
+  }
+
+  if (toolName === 'exec') {
+    const trimmed = val.trim();
+    if (!trimmed) return val;
+    // Unwrap double-encoded {"cmd": "..."} or {"command": "..."} inside `input`.
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const inner = JSON.parse(trimmed);
+        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+          const cmd = typeof inner.cmd === 'string' ? inner.cmd : typeof inner.command === 'string' ? inner.command : null;
+          if (cmd !== null) {
+            return `const __r = await tools.exec_command({ cmd: ${JSON.stringify(cmd)} }); text(__r?.output ?? __r);`;
+          }
+        }
+      } catch {
+        // Fall through to JS/shell check.
+      }
+    }
+    // Strip markdown code fences if a model wrapped JS/shell in ```...```.
+    const fenced = /^```(?:js|javascript|ts|typescript|sh|bash|zsh)?\s*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
+    const body = fenced ? fenced[1].trim() : trimmed;
+    // Keep genuine Codex V8 isolate JavaScript untouched, but treat commands
+    // that start with an obvious shell verb (e.g. `cd ... && python3 - <<'PY'`)
+    // as shell even if an embedded heredoc contains JS-like keywords (`return`).
+    const startsWithShellVerb = /^(?:cd|ls|find|cat|head|tail|wc|rg|grep|egrep|sed|awk|python3?|unzip|zip|tar|rm|mkdir|cp|mv|echo|printf|pwd|which|stat|du|df|chmod|git|node|npm|npx|textutil|pandoc)\s+/i.test(body);
+    const looksLikeJs = !startsWithShellVerb && (
+      body.startsWith('// @exec:')
+      || /\b(?:tools\.|await\s+|store\(|load\(|text\(|const\s+|let\s+|var\s+|async\s+|function\s+|return\s+|console\.)/.test(body)
+    );
+    if (!looksLikeJs) {
+      return `const __r = await tools.exec_command({ cmd: ${JSON.stringify(body)} }); text(__r?.output ?? __r);`;
+    }
+    return body;
+  }
+
+  return val;
+}
+
+/**
+ * Collect and flatten tools from BOTH top-level `req.tools` and Codex 0.180+
+ * `input[].additional_tools` items (including `type: 'namespace'` groups and
+ * `type: 'custom'` tools bridged via an `{ input: string }` function schema).
+ */
+export function collectResponsesTools(req: {
+  tools?: Array<Record<string, unknown>>;
+  input?: string | Array<Record<string, unknown>>;
+}): CollectedResponsesTools {
+  const customToolNames = new Set<string>();
+  const out: ChatToolDefinition[] = [];
+  const seen = new Set<string>();
+
+  const visit = (entry: Record<string, unknown> | undefined) => {
+    if (!entry || typeof entry !== 'object') return;
+    const type = entry.type;
+    if (type === 'namespace' && Array.isArray(entry.tools)) {
+      for (const child of entry.tools) {
+        if (child && typeof child === 'object') visit(child as Record<string, unknown>);
+      }
+      return;
+    }
+    const name = entry.name;
+    if (typeof name !== 'string' || !name) return;
+    if (type === 'function') {
+      if (seen.has(name)) return;
+      seen.add(name);
+      out.push({
+        type: 'function',
+        function: {
+          name,
+          ...(typeof entry.description === 'string' && entry.description ? { description: entry.description } : {}),
+          ...(entry.parameters && typeof entry.parameters === 'object' ? { parameters: entry.parameters as Record<string, unknown> } : {}),
+          ...(entry.strict != null ? { strict: Boolean(entry.strict) } : {}),
+        },
+      });
+    } else if (type === 'custom') {
+      customToolNames.add(name);
+      if (seen.has(name)) return;
+      seen.add(name);
+      const descParts: string[] = [];
+      if (typeof entry.description === 'string' && entry.description) descParts.push(entry.description);
+      if (name === 'exec') {
+        descParts.push(
+          'CRITICAL: Pass raw JavaScript (NOT JSON, NOT raw bash) inside the `input` string field. ' +
+          'Example to run a shell command: `const r = await tools.exec_command({ cmd: "ls -la" }); text(r.output ?? r);`',
+        );
+      } else {
+        descParts.push('Pass the raw source text for this tool inside the `input` string field.');
+      }
+      out.push({
+        type: 'function',
+        function: {
+          name,
+          description: descParts.join('\n\n'),
+          parameters: {
+            type: 'object',
+            properties: {
+              input: {
+                type: 'string',
+                description: 'Raw input payload for this custom tool.',
+              },
+            },
+            required: ['input'],
+            additionalProperties: false,
+          },
+        },
+      });
+    }
+  };
+
+  if (Array.isArray(req.tools)) {
+    for (const t of req.tools) visit(t);
+  }
+  if (Array.isArray(req.input)) {
+    for (const item of req.input) {
+      if (item && item.type === 'additional_tools' && Array.isArray(item.tools)) {
+        for (const t of item.tools) {
+          if (t && typeof t === 'object') visit(t as Record<string, unknown>);
+        }
+      }
+    }
+  }
+
+  return { tools: out.length > 0 ? out : undefined, customToolNames };
+}
+
 export function toChatTools(tools?: ResponsesRequest['tools']): ChatToolDefinition[] | undefined {
-  if (!tools?.length) return undefined;
-  // Forward only function tools — chat-completions upstreams reject other
-  // Responses-API tool types (web_search, local_shell, etc.). Codex sends those
-  // extras alongside its function tools (shell/exec, apply_patch); dropping them
-  // keeps the request valid without losing the tools that actually do the work.
-  const fns = tools.filter((t): t is typeof t & { name: string } => t.type === 'function' && typeof t.name === 'string');
-  if (!fns.length) return undefined;
-  return fns.map((t) => ({
-    type: 'function',
-    function: {
-      name: t.name,
-      ...(t.description ? { description: t.description } : {}),
-      ...(t.parameters ? { parameters: t.parameters } : {}),
-      ...(t.strict != null ? { strict: t.strict } : {}),
-    },
-  }));
+  return collectResponsesTools({ tools }).tools;
 }
 
 export function toChatToolChoice(tc?: ResponsesRequest['tool_choice']): ChatToolChoice | undefined {
@@ -518,8 +712,8 @@ export function toChatToolChoice(tc?: ResponsesRequest['tool_choice']): ChatTool
   return { type: 'function', function: { name: tc.name } };
 }
 
-function requestDeclaresToolUse(req: ResponsesRequest): boolean {
-  return (req.tools?.length ?? 0) > 0 && req.tool_choice !== 'none';
+function requestDeclaresToolUse(req: ResponsesRequest, collectedCount = 0): boolean {
+  return ((req.tools?.length ?? 0) > 0 || collectedCount > 0) && req.tool_choice !== 'none';
 }
 
 // ── Build the final (non-stream) Responses object ─────────────────────────
@@ -544,6 +738,7 @@ export function buildResponseObject(opts: {
   cachedTokens?: number;
   metadata?: Record<string, string>;
   incompleteReason?: 'max_output_tokens' | 'content_filter';
+  customToolNames?: ReadonlySet<string>;
 }) {
   const output: any[] = [];
   if (opts.text.length > 0) {
@@ -556,14 +751,25 @@ export function buildResponseObject(opts: {
     });
   }
   for (const tc of opts.toolCalls) {
-    output.push({
-      type: 'function_call',
-      id: newId('fc'),
-      call_id: tc.id,
-      name: tc.function.name,
-      arguments: tc.function.arguments,
-      status: 'completed',
-    });
+    if (opts.customToolNames?.has(tc.function.name)) {
+      output.push({
+        type: 'custom_tool_call',
+        id: newId('ctc'),
+        call_id: tc.id,
+        name: tc.function.name,
+        input: unwrapCustomToolInput(tc.function.arguments, tc.function.name),
+        status: 'completed',
+      });
+    } else {
+      output.push({
+        type: 'function_call',
+        id: newId('fc'),
+        call_id: tc.id,
+        name: tc.function.name,
+        arguments: tc.function.arguments,
+        status: 'completed',
+      });
+    }
   }
 
   return {
@@ -745,7 +951,7 @@ export async function handleResponses(req: Request, res: Response): Promise<void
 
   const stream = reqData.stream ?? false;
   let messages = toChatMessages(reqData);
-  const tools = toChatTools(reqData.tools);
+  const { tools, customToolNames } = collectResponsesTools(reqData as any);
   // name → parameter schema, for repairing double-encoded tool arguments on
   // the way back out (see lib/tool-args.ts).
   const toolSchemas = toolSchemaMap(tools);
@@ -902,7 +1108,7 @@ export async function handleResponses(req: Request, res: Response): Promise<void
     const members = resolved?.memberDbIds ?? null;
     if (members && members.length > 0) {
       groupChain = resolveModelGroupCandidates(members, resolved!.demotedDbIds);
-      if (groupChain.length === 0) {
+      if (groupChain.length === 0 || !hasUsableKeyForCandidates(groupChain)) {
         groupChain = undefined;
         resolvedChain = resolveRoutingChain(AUTO_MODEL_ID);
         stickyStrategyKey = resolvedChain.strategyKey === 'auto' ? undefined : resolvedChain.strategyKey;
@@ -939,7 +1145,7 @@ export async function handleResponses(req: Request, res: Response): Promise<void
   // routing decision from the original Responses payload, not the subset of
   // function tools we can forward to chat providers, because Codex may include
   // built-in tool descriptors alongside or instead of function descriptors.
-  const wantsTools = requestDeclaresToolUse(reqData);
+  const wantsTools = requestDeclaresToolUse(reqData, tools?.length ?? 0);
   if (wantsTools && !hasEnabledToolsModel()) {
     res.status(422).json({
       error: {
@@ -1332,7 +1538,7 @@ export async function handleResponses(req: Request, res: Response): Promise<void
         // `index ?? 0` welded packed parallel calls into one item); rescued
         // inline calls by a synthetic number.
         const toolCallRouter = new ToolCallAccumulator();
-        const toolAcc = new Map<ToolCallAcc | number, { outputIndex: number; itemId: string; callId: string; name: string; args: string }>();
+        const toolAcc = new Map<ToolCallAcc | number, { outputIndex: number; itemId: string; callId: string; name: string; args: string; isCustom?: boolean }>();
         let totalOutputTokens = 0;
         // #764: thinking tokens are tracked separately so the final Response
         // object can report `output_tokens_details.reasoning_tokens` truthfully
@@ -1523,7 +1729,7 @@ export async function handleResponses(req: Request, res: Response): Promise<void
               totalReasoningTokens += Math.ceil(reasoning.length / 4);
             }
 
-            // Tool-call deltas → function_call item + argument deltas.
+            // Tool-call deltas → function_call or custom_tool_call item + deltas.
             for (const tc of delta.tool_calls ?? []) {
               const call = toolCallRouter.add(tc);
               let acc = toolAcc.get(call);
@@ -1535,18 +1741,35 @@ export async function handleResponses(req: Request, res: Response): Promise<void
                 }
                 commit();
                 closeOpenTextItem();
-                acc = { outputIndex: outputIndex++, itemId: newId('fc'), callId: tc.id || newId('call'), name: call.name, args: '' };
+                const isCustom = customToolNames.has(call.name);
+                acc = {
+                  outputIndex: outputIndex++,
+                  itemId: newId(isCustom ? 'ctc' : 'fc'),
+                  callId: tc.id || newId('call'),
+                  name: call.name,
+                  args: '',
+                  isCustom,
+                };
                 toolAcc.set(call, acc);
-                sse('response.output_item.added', {
-                  output_index: acc.outputIndex,
-                  item: { id: acc.itemId, type: 'function_call', status: 'in_progress', call_id: acc.callId, name: acc.name, arguments: '' },
-                });
+                if (isCustom) {
+                  sse('response.output_item.added', {
+                    output_index: acc.outputIndex,
+                    item: { id: acc.itemId, type: 'custom_tool_call', status: 'in_progress', call_id: acc.callId, name: acc.name, input: '' },
+                  });
+                } else {
+                  sse('response.output_item.added', {
+                    output_index: acc.outputIndex,
+                    item: { id: acc.itemId, type: 'function_call', status: 'in_progress', call_id: acc.callId, name: acc.name, arguments: '' },
+                  });
+                }
               }
               const argFrag = tc.function?.arguments ?? '';
               acc.name = call.name;
               if (argFrag) {
                 acc.args += argFrag;
-                sse('response.function_call_arguments.delta', { item_id: acc.itemId, output_index: acc.outputIndex, delta: argFrag });
+                if (!acc.isCustom) {
+                  sse('response.function_call_arguments.delta', { item_id: acc.itemId, output_index: acc.outputIndex, delta: argFrag });
+                }
               }
             }
           }
@@ -1588,20 +1811,32 @@ export async function handleResponses(req: Request, res: Response): Promise<void
               for (const c of rescue.calls) {
                 const idx = 1000 + rescuedIdx++; // synthetic accumulator keys, past any provider index
                 commit();
+                const isCustom = customToolNames.has(c.name);
                 const repairedArgs = repairToolArguments(c.arguments, toolSchemas.get(c.name));
                 const acc = {
                   outputIndex: outputIndex++,
-                  itemId: newId('fc'), callId: newId('call'), name: c.name, args: repairedArgs,
+                  itemId: newId(isCustom ? 'ctc' : 'fc'),
+                  callId: newId('call'),
+                  name: c.name,
+                  args: repairedArgs,
+                  isCustom,
                 };
                 toolAcc.set(idx, acc);
-                sse('response.output_item.added', {
-                  output_index: acc.outputIndex,
-                  item: { id: acc.itemId, type: 'function_call', status: 'in_progress', call_id: acc.callId, name: acc.name, arguments: '' },
-                });
-                if (repairedArgs) {
-                  sse('response.function_call_arguments.delta', {
-                    item_id: acc.itemId, output_index: acc.outputIndex, delta: repairedArgs,
+                if (isCustom) {
+                  sse('response.output_item.added', {
+                    output_index: acc.outputIndex,
+                    item: { id: acc.itemId, type: 'custom_tool_call', status: 'in_progress', call_id: acc.callId, name: acc.name, input: '' },
                   });
+                } else {
+                  sse('response.output_item.added', {
+                    output_index: acc.outputIndex,
+                    item: { id: acc.itemId, type: 'function_call', status: 'in_progress', call_id: acc.callId, name: acc.name, arguments: '' },
+                  });
+                  if (repairedArgs) {
+                    sse('response.function_call_arguments.delta', {
+                      item_id: acc.itemId, output_index: acc.outputIndex, delta: repairedArgs,
+                    });
+                  }
                 }
               }
             } else {
@@ -1664,8 +1899,17 @@ export async function handleResponses(req: Request, res: Response): Promise<void
           const finalToolCalls: ChatToolCall[] = [];
           for (const acc of toolAcc.values()) {
             const repairedArgs = repairToolArguments(acc.args, toolSchemas.get(acc.name));
-            sse('response.function_call_arguments.done', { item_id: acc.itemId, output_index: acc.outputIndex, arguments: repairedArgs });
-            sse('response.output_item.done', { output_index: acc.outputIndex, item: { id: acc.itemId, type: 'function_call', status: 'completed', call_id: acc.callId, name: acc.name, arguments: repairedArgs } });
+            if (acc.isCustom) {
+              const customInput = unwrapCustomToolInput(repairedArgs, acc.name);
+              if (customInput) {
+                sse('response.custom_tool_call_input.delta', { item_id: acc.itemId, output_index: acc.outputIndex, delta: customInput });
+              }
+              sse('response.custom_tool_call_input.done', { item_id: acc.itemId, output_index: acc.outputIndex, input: customInput });
+              sse('response.output_item.done', { output_index: acc.outputIndex, item: { id: acc.itemId, type: 'custom_tool_call', status: 'completed', call_id: acc.callId, name: acc.name, input: customInput } });
+            } else {
+              sse('response.function_call_arguments.done', { item_id: acc.itemId, output_index: acc.outputIndex, arguments: repairedArgs });
+              sse('response.output_item.done', { output_index: acc.outputIndex, item: { id: acc.itemId, type: 'function_call', status: 'completed', call_id: acc.callId, name: acc.name, arguments: repairedArgs } });
+            }
             finalToolCalls.push({ id: acc.callId, type: 'function', function: { name: acc.name, arguments: repairedArgs } });
           }
 
@@ -1676,6 +1920,7 @@ export async function handleResponses(req: Request, res: Response): Promise<void
             toolCalls: finalToolCalls, promptTokens: inputTokens, completionTokens: outputTokens,
             reasoningTokens: upstreamUsage?.completion_tokens_details?.reasoning_tokens ?? totalReasoningTokens,
             incompleteReason: incomplete,
+            customToolNames,
           });
           sse(incomplete ? 'response.incomplete' : 'response.completed', { response: finalResponse });
           res.end();
@@ -1821,6 +2066,7 @@ export async function handleResponses(req: Request, res: Response): Promise<void
         promptTokens, completionTokens, reasoningTokens,
         cachedTokens: result.usage?.prompt_tokens_details?.cached_tokens,
         incompleteReason: incompleteReason(result.choices[0]?.finish_reason),
+        customToolNames,
       }));
 
       traceRouteEvent('Responses', {

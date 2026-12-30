@@ -2388,6 +2388,32 @@ export function resolveModelGroupCandidates(
   return orderChain(rows, strategy);
 }
 
+/**
+ * Returns true if at least one candidate row has an enabled+healthy API key
+ * (respecting custom model endpoint pinning via `key_id`). Used by explicit
+ * model fallback paths so a model group whose only configured custom endpoint
+ * is disabled falls back to auto-routing instead of exhausting with no upstream.
+ */
+export function hasUsableKeyForCandidates(candidates: readonly ChainRow[]): boolean {
+  if (candidates.length === 0) return false;
+  const db = getDb();
+  const keysByPlatform = new Map<string, ReturnType<typeof usableKeysForPlatform>>();
+  for (const entry of candidates) {
+    let keys = keysByPlatform.get(entry.platform);
+    if (!keys) {
+      keys = usableKeysForPlatform(db, entry.platform);
+      keysByPlatform.set(entry.platform, keys);
+    }
+    if (keys.length === 0) continue;
+    if (entry.platform === 'custom' && entry.key_id != null) {
+      const endpointKeyIds = endpointKeyIdsFor(db, entry.key_id);
+      if (!keys.some(k => endpointKeyIds.has(k.id))) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 // A panel candidate surfaced to the fusion layer: enough to pick a diverse set
 // and resolve each to a pinned dispatch.
 export interface FusionCandidate {

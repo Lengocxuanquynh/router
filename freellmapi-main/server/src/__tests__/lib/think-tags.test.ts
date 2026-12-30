@@ -47,6 +47,24 @@ describe('splitThinkTag (non-streaming)', () => {
       reasoning: 'a',
     });
   });
+
+  it('extracts an orphan closing </think> block on its own line when <think> was omitted', () => {
+    expect(splitThinkTag('Draft reasoning.\n</think>\nFinal answer.')).toEqual({
+      content: 'Final answer.',
+      reasoning: 'Draft reasoning.',
+    });
+  });
+
+  it('does NOT strip an orphan </think> inline or when nothing follows it', () => {
+    expect(splitThinkTag('Use </think> to close a block.')).toEqual({
+      content: 'Use </think> to close a block.',
+      reasoning: '',
+    });
+    expect(splitThinkTag('Draft reasoning.\n</think>')).toEqual({
+      content: 'Draft reasoning.\n</think>',
+      reasoning: '',
+    });
+  });
 });
 
 describe('extractThinkFromMessage', () => {
@@ -55,6 +73,13 @@ describe('extractThinkFromMessage', () => {
     extractThinkFromMessage(msg);
     expect(msg.content).toBe('because');
     expect(msg.reasoning_content).toBe('why');
+  });
+
+  it('moves an orphan </think> preamble into reasoning_content in place', () => {
+    const msg: { content?: unknown; reasoning_content?: string } = { content: 'internal draft\n</think>\nClean answer' };
+    extractThinkFromMessage(msg);
+    expect(msg.content).toBe('Clean answer');
+    expect(msg.reasoning_content).toBe('internal draft');
   });
 
   it('appends to a provider-set reasoning_content instead of clobbering it', () => {

@@ -3,6 +3,8 @@ import {
   toChatMessages,
   toChatTools,
   toChatToolChoice,
+  collectResponsesTools,
+  unwrapCustomToolInput,
   buildResponseObject,
   responsesInputRequestsComputerUse,
   responsesInputHasFileIdImage,
@@ -327,5 +329,114 @@ describe('chat result → Responses object (#96)', () => {
     });
     expect(r.output).toHaveLength(1);
     expect(r.output[0]).toMatchObject({ type: 'function_call', call_id: 'call_1', name: 'f', arguments: '{}' });
+  });
+});
+
+describe('Codex synthetic function_call_output without call_id', () => {
+  it('converts call_id-less function_call_output (e.g. agent.ide_context) to user context instead of orphan tool message', () => {
+    const msgs = toChatMessages({
+      input: [
+        {
+          type: 'function_call_output',
+          id: 'fco_1',
+          name: 'ide_context',
+          namespace: 'agent',
+          output: '# Context from my IDE setup:\nActive file: responses.ts',
+        } as any,
+        { role: 'user', content: 'check status' },
+      ],
+    });
+    expect(msgs).toEqual([
+      { role: 'user', content: '# Context from my IDE setup:\nActive file: responses.ts' },
+      { role: 'user', content: 'check status' },
+    ]);
+  });
+
+  it('drops empty call_id-less function_call_output items', () => {
+    const msgs = toChatMessages({
+      input: [
+        { type: 'function_call_output', id: 'fco_empty', output: '   ' } as any,
+        { role: 'user', content: 'hi' },
+      ],
+    });
+    expect(msgs).toEqual([{ role: 'user', content: 'hi' }]);
+  });
+});
+
+describe('Codex 0.180 additional_tools, namespace, and custom tool bridge', () => {
+  it('flattens additional_tools namespaces and bridges custom exec tool into function schema', () => {
+    const { tools, customToolNames } = collectResponsesTools({
+      input: [
+        {
+          type: 'additional_tools',
+          id: 'at_1',
+          role: 'developer',
+          tools: [
+            {
+              type: 'namespace',
+              name: 'functions',
+              tools: [
+                { type: 'custom', name: 'exec', description: 'Run JS code', format: { type: 'grammar' } },
+                { type: 'function', name: 'wait', description: 'Wait cell', parameters: { type: 'object', properties: {} } },
+              ],
+            },
+            {
+              type: 'namespace',
+              name: 'clock',
+              tools: [
+                { type: 'function', name: 'sleep', description: 'Sleep', parameters: { type: 'object', properties: {} } },
+              ],
+            },
+          ],
+        },
+        { role: 'user', content: 'list files' },
+      ],
+    });
+    expect([...customToolNames]).toEqual(['exec']);
+    expect(tools?.map(t => t.function.name)).toEqual(['exec', 'wait', 'sleep']);
+    expect(tools?.[0].function.parameters).toMatchObject({
+      type: 'object',
+      properties: { input: { type: 'string' } },
+      required: ['input'],
+    });
+  });
+
+  it('unwraps custom tool input and emits custom_tool_call output items', () => {
+    expect(unwrapCustomToolInput('{"input":"ls -la"}')).toBe('ls -la');
+    expect(unwrapCustomToolInput('{"code":"pwd"}')).toBe('pwd');
+    expect(unwrapCustomToolInput('await tools.exec_command({cmd:"ls"})', 'exec')).toBe('await tools.exec_command({cmd:"ls"})');
+    expect(unwrapCustomToolInput('{"cmd":"find . -maxdepth 2"}', 'exec')).toBe('const __r = await tools.exec_command({ cmd: "find . -maxdepth 2" }); text(__r?.output ?? __r);');
+    expect(unwrapCustomToolInput('{"input":"{\\"cmd\\":\\"ls\\"}"}', 'exec')).toBe('const __r = await tools.exec_command({ cmd: "ls" }); text(__r?.output ?? __r);');
+    expect(unwrapCustomToolInput('find . -maxdepth 3 -type f | head -20', 'exec')).toBe('const __r = await tools.exec_command({ cmd: "find . -maxdepth 3 -type f | head -20" }); text(__r?.output ?? __r);');
+
+    const r = buildResponseObject({
+      id: 'resp_1',
+      model: 'm',
+      text: '',
+      toolCalls: [
+        { id: 'call_exec', type: 'function', function: { name: 'exec', arguments: '{"input":"ls"}' } },
+        { id: 'call_wait', type: 'function', function: { name: 'wait', arguments: '{"cell_id":"1"}' } },
+      ],
+      promptTokens: 1,
+      completionTokens: 1,
+      customToolNames: new Set(['exec']),
+    });
+    expect(r.output[0]).toMatchObject({ type: 'custom_tool_call', call_id: 'call_exec', name: 'exec', input: 'const __r = await tools.exec_command({ cmd: "ls" }); text(__r?.output ?? __r);', status: 'completed' });
+    expect(r.output[1]).toMatchObject({ type: 'function_call', call_id: 'call_wait', name: 'wait', arguments: '{"cell_id":"1"}', status: 'completed' });
+  });
+
+  it('replays custom_tool_call and custom_tool_call_output as paired assistant/tool messages', () => {
+    const msgs = toChatMessages({
+      input: [
+        { role: 'user', content: 'ls' },
+        { type: 'custom_tool_call', call_id: 'call_1', name: 'exec', input: 'await tools.exec_command({cmd:"ls"})' } as any,
+        { type: 'custom_tool_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: 'file1.md' }] } as any,
+      ],
+    });
+    expect(msgs).toEqual([
+      { role: 'user', content: 'ls' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'exec', arguments: '{"input":"await tools.exec_command({cmd:\\"ls\\"})"}' } }] },
+      { role: 'tool', tool_call_id: 'call_1', content: 'file1.md' },
+    ]);
   });
 });

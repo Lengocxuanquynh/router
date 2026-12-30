@@ -127,23 +127,38 @@ export class ThinkTagStreamFilter {
   }
 }
 
-/** Non-streaming split of a complete message body. Returns the original text
- *  as `content` (reasoning: '') when the message doesn't open with `<think>`. */
+/**
+ * Non-streaming split of a complete message body.
+ * Handles both a leading `<think>…</think>` block and an orphan closing
+ * `</think>` on its own line (when a reasoning model forgets the opening tag
+ * but still separates reasoning from the final answer).
+ */
 export function splitThinkTag(text: string): ThinkSplit {
   const filter = new ThinkTagStreamFilter();
   const main = filter.push(text);
   const tail = filter.flush();
-  return { content: main.content + tail.content, reasoning: main.reasoning + tail.reasoning };
+  const result = { content: main.content + tail.content, reasoning: main.reasoning + tail.reasoning };
+  if (result.reasoning.length === 0 && !text.includes(OPEN_TAG)) {
+    const m = /^([\s\S]+?)\r?\n\s*<\/think>\s*([\s\S]+)$/.exec(text);
+    if (m) {
+      const reasoning = m[1].trimEnd();
+      const content = m[2].trimStart();
+      if (reasoning.length > 0 && content.length > 0) {
+        return { content, reasoning };
+      }
+    }
+  }
+  return result;
 }
 
 /**
  * In-place extraction for a non-streaming choice message: moves a leading
- * `<think>…</think>` block out of `content` into `reasoning_content`
- * (appending when the provider already set one). No-op for messages without
- * an opening tag, so no-knob/no-tag responses are byte-identical.
+ * `<think>…</think>` block (or orphan closing `</think>` reasoning preamble)
+ * out of `content` into `reasoning_content` (appending when the provider
+ * already set one). No-op for messages without a think tag.
  */
 export function extractThinkFromMessage(msg: { content?: unknown; reasoning_content?: string }): void {
-  if (typeof msg.content !== 'string' || !msg.content.includes(OPEN_TAG)) return;
+  if (typeof msg.content !== 'string' || (!msg.content.includes(OPEN_TAG) && !msg.content.includes(CLOSE_TAG))) return;
   const { content, reasoning } = splitThinkTag(msg.content);
   if (reasoning.length === 0) return;
   msg.content = content;
